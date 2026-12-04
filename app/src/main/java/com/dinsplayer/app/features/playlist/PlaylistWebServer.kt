@@ -36,9 +36,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.dinsplayer.app.core.network.FallbackDns
+import com.dinsplayer.app.core.network.PlaylistProtection
+import com.dinsplayer.app.core.network.UserAgents
 import com.dinsplayer.app.data.models.Playlist
 import com.dinsplayer.app.data.models.PlaylistType
 import com.dinsplayer.app.ui.theme.*
+import com.dinsplayer.app.core.network.LocalHttpIo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,14 +49,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -252,28 +254,38 @@ fun WebServerPlaylistDialog(
     var lastAddedName by remember { mutableStateOf<String?>(null) }
     var addedCount by remember { mutableIntStateOf(0) }
 
-    val currentPlaylists by rememberUpdatedState(existingPlaylists)
+    val playlistsSnapshotRef = remember { java.util.concurrent.atomic.AtomicReference(existingPlaylists) }
+    SideEffect { playlistsSnapshotRef.set(existingPlaylists) }
     val currentOnAdd by rememberUpdatedState(onAddPlaylist)
 
-    DisposableEffect(Unit) {
-        val server = LocalPlaylistHttpServer(
+    val server = remember {
+        LocalPlaylistHttpServer(
             context = context.applicationContext,
-            getExistingPlaylists = { currentPlaylists },
+            getExistingPlaylists = { playlistsSnapshotRef.get() },
             onPlaylistSubmitted = { playlist ->
                 currentOnAdd(playlist)
                 lastAddedName = playlist.name
                 addedCount += 1
             }
         )
-        runCatching {
-            server.start()
-            serverUrl = server.getServerUrl()
+    }
+
+    LaunchedEffect(server) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                server.start()
+                server.getServerUrl()
+            }
+        }.onSuccess { url ->
+            serverUrl = url
         }.onFailure { err ->
             serverError = err.message ?: "Gagal memulai web server lokal"
         }
+    }
 
+    DisposableEffect(server) {
         onDispose {
-            server.stop()
+            CoroutineScope(Dispatchers.IO).launch { server.stop() }
         }
     }
 
@@ -730,6 +742,9 @@ internal class LocalPlaylistHttpServer(
 ) {
     private var serverSocket: ServerSocket? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Each upload can be up to 20 MB, so only a few are handled at once.
+    private val connectionLimiter = kotlinx.coroutines.sync.Semaphore(3)
+    private val sessionToken = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
     var port: Int = 8080
         private set
 
@@ -755,7 +770,18 @@ internal class LocalPlaylistHttpServer(
                 } catch (_: Exception) {
                     break
                 }
-                launch { handleClient(client) }
+                launch {
+                    // An unhandled exception in a child launch reaches the thread handler and
+                    // kills the app; a dropped or slow client must only close its own socket.
+                    try {
+                        connectionLimiter.withPermit { handleClient(client) }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        runCatching { client.close() }
+                        throw e
+                    } catch (e: Throwable) {
+                        runCatching { client.close() }
+                    }
+                }
             }
         }
     }
@@ -767,74 +793,39 @@ internal class LocalPlaylistHttpServer(
     }
 
     fun getServerUrl(): String {
-        val ip = findLocalIpv4Address() ?: "127.0.0.1"
+        val ip = LocalHttpIo.findLocalIpv4Address() ?: "127.0.0.1"
         return "http://$ip:$port"
-    }
-
-    private fun findLocalIpv4Address(): String? {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            val candidates = mutableListOf<Pair<Int, String>>()
-            for (nif in interfaces) {
-                if (!nif.isUp || nif.isLoopback) continue
-                val name = nif.name.lowercase()
-                for (addr in nif.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        val priority = when {
-                            name.startsWith("wlan") || name.startsWith("eth") -> 1
-                            ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.") -> 2
-                            else -> 3
-                        }
-                        candidates.add(priority to ip)
-                    }
-                }
-            }
-            candidates.minByOrNull { it.first }?.second
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private suspend fun handleClient(socket: Socket) {
         socket.use { client ->
             client.soTimeout = 15_000
-            val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+            val input = java.io.BufferedInputStream(client.getInputStream())
             val out = client.getOutputStream()
 
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(" ")
-            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
-            val path = parts.getOrNull(1) ?: "/"
-
-            var contentLength = 0
-            while (true) {
-                val header = reader.readLine()
-                if (header.isNullOrEmpty()) break
-                if (header.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = header.substringAfter(":").trim().toIntOrNull() ?: 0
-                }
-            }
+            val head = LocalHttpIo.readHead(input) ?: return
+            val method = head.method
+            val path = head.path
+            val contentLength = head.contentLength
 
             if (method == "GET" && (path == "/" || path.startsWith("/?"))) {
-                val htmlBytes = WEB_FORM_HTML.toByteArray(Charsets.UTF_8)
+                val htmlBytes = WEB_FORM_HTML
+                    .replace("__SESSION_TOKEN__", sessionToken)
+                    .toByteArray(Charsets.UTF_8)
                 sendResponse(out, 200, "text/html; charset=utf-8", htmlBytes)
                 return
             }
 
             if (method == "POST" && (path == "/api/playlist" || path == "/api/test" || path == "/api/download")) {
+                if (head.sessionToken != sessionToken) {
+                    sendJson(out, 403, false, "Sesi tidak valid. Muat ulang halaman.")
+                    return
+                }
                 if (contentLength <= 0 || contentLength > 20 * 1024 * 1024) {
                     sendJson(out, 400, false, "Ukuran data tidak valid (maksimal 20 MB)")
                     return
                 }
-                val bodyChars = CharArray(contentLength)
-                var totalRead = 0
-                while (totalRead < contentLength) {
-                    val r = reader.read(bodyChars, totalRead, contentLength - totalRead)
-                    if (r == -1) break
-                    totalRead += r
-                }
-                val bodyStr = String(bodyChars, 0, totalRead)
+                val bodyStr = LocalHttpIo.readBody(input, contentLength)
                 when (path) {
                     "/api/playlist" -> handlePlaylistPost(out, bodyStr)
                     "/api/test" -> handlePlaylistTest(out, bodyStr)
@@ -859,6 +850,7 @@ internal class LocalPlaylistHttpServer(
             val username = json.optString("username", "").trim()
             val password = json.optString("password", "")
             val userAgent = json.optString("userAgent", "").trim()
+            val safeUserAgent = if (UserAgents.isPremium(userAgent)) "" else userAgent
             val customHeaders = json.optString("customHeaders", "").trim()
 
             if (name.isBlank()) {
@@ -931,11 +923,14 @@ internal class LocalPlaylistHttpServer(
                 username = if (isXtream) username else "",
                 password = if (isXtream) password else "",
                 serverUrl = if (isXtream) serverUrl else "",
-                userAgent = userAgent,
+                userAgent = safeUserAgent,
                 customHeaders = customHeaders,
                 isActive = true,
                 addedAt = System.currentTimeMillis()
             )
+            if (UserAgents.isPremium(userAgent)) {
+                PlaylistProtection.markProtected(context, playlist)
+            }
 
             withContext(Dispatchers.Main) {
                 onPlaylistSubmitted(playlist)
@@ -962,33 +957,14 @@ internal class LocalPlaylistHttpServer(
                     sendJson(out, 400, false, "Silakan isi URL Server dan Username terlebih dahulu")
                     return
                 }
-                val ua = userAgent.takeIf { it.isNotBlank() }
-                    ?: "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.60 Mobile Safari/537.36"
-                val client = FallbackDns.configure(
-                    OkHttpClient.Builder()
-                        .connectTimeout(15, TimeUnit.SECONDS)
-                        .readTimeout(15, TimeUnit.SECONDS)
-                ).build()
-                val testUrl = "$serverUrl/player_api.php?username=${android.net.Uri.encode(username)}&password=${android.net.Uri.encode(password)}"
-                val req = Request.Builder().url(testUrl).header("User-Agent", ua).build()
-                val response = client.newCall(req).execute()
-                if (!response.isSuccessful) {
-                    response.body?.close()
-                    sendJson(out, 200, false, "HTTP ${response.code}: Gagal akses panel")
-                    return
-                }
-                val respStr = response.use { it.body?.string() } ?: ""
-                val parsed = JSONTokener(respStr).nextValue()
-                if (parsed is JSONObject && parsed.has("user_info")) {
-                    val status = parsed.getJSONObject("user_info").optString("status", "")
-                    if (status.equals("Active", ignoreCase = true)) {
-                        sendJson(out, 200, true, "✅ Login sukses! Status akun: Active")
-                    } else {
-                        sendJson(out, 200, false, "⚠️ Akun tidak aktif (Status: $status)")
-                    }
-                } else {
-                    sendJson(out, 200, false, "❌ Respon server tidak valid atau otentikasi gagal")
-                }
+                val res = PlaylistProtection.probeXtream(
+                    serverUrl = serverUrl,
+                    username = username,
+                    password = password,
+                    preferredUa = userAgent.takeIf { it.isNotBlank() && it != "EMPTY_UA" },
+                    context = context,
+                )
+                sendJson(out, 200, res.ok, res.message, protected = res.isPremiumOnly)
                 return
             }
 
@@ -1001,35 +977,12 @@ internal class LocalPlaylistHttpServer(
                 sendJson(out, 200, isM3u, if (isM3u) "✅ Isi raw M3U valid" else "⚠️ Format raw M3U tidak valid")
                 return
             }
-            val client = FallbackDns.configure(
-                OkHttpClient.Builder()
-                    .connectTimeout(15, TimeUnit.SECONDS)
-                    .readTimeout(15, TimeUnit.SECONDS)
-                    .followRedirects(true)
-                    .followSslRedirects(true)
-            ).build()
-            val reqBuilder = Request.Builder().url(urlOrRaw)
-            if (userAgent.isNotBlank()) reqBuilder.header("User-Agent", userAgent)
-            val response = client.newCall(reqBuilder.build()).execute()
-            if (!response.isSuccessful) {
-                response.body?.close()
-                sendJson(out, 200, false, "HTTP ${response.code}: Server menolak request")
-                return
-            }
-            val source = response.body?.source()
-            source?.request(4096L)
-            val peek = source?.buffer?.snapshot()?.utf8() ?: ""
-            response.close()
-            val trimmed = peek.trimStart()
-            val isM3u = trimmed.startsWith("#EXTM3U") || trimmed.contains("#EXTINF:")
-            val isTxt = trimmed.lines().take(10).any {
-                it.trim().startsWith("http://") || it.trim().startsWith("https://")
-            }
-            when {
-                isM3u -> sendJson(out, 200, true, "✅ Format M3U valid dan siap digunakan")
-                isTxt -> sendJson(out, 200, true, "✅ Format daftar URL valid")
-                else -> sendJson(out, 200, false, "⚠️ URL bisa diakses tapi isinya bukan playlist M3U")
-            }
+            val res = PlaylistProtection.probeM3uUrl(
+                url = urlOrRaw,
+                preferredUa = userAgent.takeIf { it.isNotBlank() && it != "EMPTY_UA" },
+                context = context,
+            )
+            sendJson(out, 200, res.ok, res.message, protected = res.isPremiumOnly)
         } catch (e: Exception) {
             sendJson(out, 200, false, "❌ Gagal terhubung: ${e.message?.take(60)}")
         }
@@ -1047,51 +1000,53 @@ internal class LocalPlaylistHttpServer(
                 return
             }
 
+            if (UserAgents.isPremium(userAgent) || PlaylistProtection.isProtectedM3uUrl(urlOrRaw)) {
+                sendJson(out, 403, false, PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE, protected = true)
+                return
+            }
+
             val isUrl = urlOrRaw.startsWith("http://") || urlOrRaw.startsWith("https://")
             val contentToSave = if (isUrl) {
-                val client = FallbackDns.configure(
-                    OkHttpClient.Builder()
-                        .connectTimeout(15, TimeUnit.SECONDS)
-                        .readTimeout(120, TimeUnit.SECONDS)
-                        .callTimeout(150, TimeUnit.SECONDS)
-                        .followRedirects(true)
-                        .followSslRedirects(true)
-                ).build()
-                val reqBuilder = Request.Builder().url(urlOrRaw)
-                if (userAgent.isNotBlank()) reqBuilder.header("User-Agent", userAgent)
-                val response = client.newCall(reqBuilder.build()).execute()
-                if (!response.isSuccessful) {
-                    response.body?.close()
-                    sendJson(out, 200, false, "Gagal mengunduh: HTTP ${response.code}")
-                    return
+                when (
+                    val res = PlaylistProtection.fetchM3uForDeviceDownload(
+                        url = urlOrRaw,
+                        preferredUa = userAgent.takeIf { it.isNotBlank() && it != "EMPTY_UA" },
+                        context = context,
+                    )
+                ) {
+                    is PlaylistProtection.SafeDownloadResult.Allowed -> res.content
+                    is PlaylistProtection.SafeDownloadResult.BlockedPremiumOnly -> {
+                        sendJson(out, 403, false, PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE, protected = true)
+                        return
+                    }
+                    is PlaylistProtection.SafeDownloadResult.Failed -> {
+                        sendJson(out, 200, false, res.reason)
+                        return
+                    }
                 }
-                val contentLength = response.body?.contentLength() ?: -1L
-                if (contentLength > 50_000_000L) {
-                    response.body?.close()
-                    sendJson(out, 200, false, "File terlalu besar (>50 MB), tidak dapat disimpan")
-                    return
-                }
-                response.use { it.body?.string() } ?: ""
             } else {
                 urlOrRaw
             }
 
-            val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-            val appDir = File(downloadsDir, "dinsplayer").apply { if (!exists()) mkdirs() }
-            val safeName = name.replace("[^a-zA-Z0-9.-]".toRegex(), "_").takeIf { it.isNotBlank() } ?: "playlist"
-            val file = File(appDir, "$safeName.m3u")
-            file.writeText(contentToSave, Charsets.UTF_8)
+            val savedPath = PlaylistDownloads.saveM3u(context, name, contentToSave)
 
-            sendJson(out, 200, true, "✅ Berhasil disimpan di Downloads/dinsplayer/$safeName.m3u")
+            sendJson(out, 200, true, "Berhasil disimpan di $savedPath")
         } catch (e: Exception) {
-            sendJson(out, 200, false, "❌ Gagal menyimpan: ${e.message}")
+            sendJson(out, 200, false, "Gagal menyimpan: ${e.message}")
         }
     }
 
-    private fun sendJson(out: OutputStream, status: Int, ok: Boolean, message: String) {
+    private fun sendJson(
+        out: OutputStream,
+        status: Int,
+        ok: Boolean,
+        message: String,
+        protected: Boolean = false,
+    ) {
         val payload = JSONObject().apply {
             put("ok", ok)
             put("message", message)
+            put("protected", protected)
         }.toString().toByteArray(Charsets.UTF_8)
         sendResponse(out, status, "application/json; charset=utf-8", payload)
     }
@@ -1100,6 +1055,7 @@ internal class LocalPlaylistHttpServer(
         val statusText = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
+            403 -> "Forbidden"
             404 -> "Not Found"
             409 -> "Conflict"
             else -> "Internal Server Error"
@@ -1389,6 +1345,10 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     uploadedFileName = '';
     uploadedFileContent = '';
     document.getElementById('fileNameHint').innerText = 'Pilih file .m3u/.txt atau tempel URL/playlist';
+    if (selectedType === 0) {
+      document.getElementById('downloadBtn').disabled = false;
+      document.getElementById('downloadBtn').className = 'outline-btn';
+    }
   }
 
   function togglePwd() {
@@ -1474,17 +1434,26 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     };
   }
 
+  var SESSION_TOKEN = '__SESSION_TOKEN__';
+
   function testSource() {
     var btn = document.getElementById('testBtn');
     btn.disabled = true;
     btn.innerText = 'Mengecek...';
     fetch('/api/test', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': SESSION_TOKEN },
       body: JSON.stringify(buildPayload())
     })
     .then(function(r) { return r.json(); })
-    .then(function(res) { showMsg(res.message, res.ok); })
+    .then(function(res) {
+      showMsg(res.message, res.ok);
+      if (res.protected) {
+        document.getElementById('downloadBtn').className = 'outline-btn hidden';
+      } else if (selectedType === 0) {
+        document.getElementById('downloadBtn').className = 'outline-btn';
+      }
+    })
     .catch(function(err) { showMsg('Gagal mengecek: ' + err, false); })
     .finally(function() {
       btn.disabled = false;
@@ -1498,11 +1467,16 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     btn.innerText = 'Menyimpan...';
     fetch('/api/download', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': SESSION_TOKEN },
       body: JSON.stringify(buildPayload())
     })
     .then(function(r) { return r.json(); })
-    .then(function(res) { showMsg(res.message, res.ok); })
+    .then(function(res) {
+      showMsg(res.message, res.ok);
+      if (res.protected) {
+        document.getElementById('downloadBtn').className = 'outline-btn hidden';
+      }
+    })
     .catch(function(err) { showMsg('Gagal menyimpan: ' + err, false); })
     .finally(function() {
       btn.disabled = false;
@@ -1517,7 +1491,7 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
 
     fetch('/api/playlist', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': SESSION_TOKEN },
       body: JSON.stringify(buildPayload())
     })
     .then(function(r) { return r.json(); })

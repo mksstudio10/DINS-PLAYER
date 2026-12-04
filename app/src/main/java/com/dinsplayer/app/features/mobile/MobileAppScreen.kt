@@ -52,19 +52,37 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.datastore.preferences.core.edit
+import com.dinsplayer.app.core.i18n.AppLanguage
+import com.dinsplayer.app.core.i18n.AppLocaleState
+import com.dinsplayer.app.data.KEY_APP_LANGUAGE
+import com.dinsplayer.app.data.KEY_EPG_URLS
+import com.dinsplayer.app.data.KEY_INITIAL_SETUP_DONE
+import com.dinsplayer.app.data.KEY_SEEN_TUTORIAL_TABS
 import com.dinsplayer.app.data.db.AppDatabase
 import com.dinsplayer.app.features.beranda.BerandaScreen
 import com.dinsplayer.app.features.livetv.LiveTvScreen
 import com.dinsplayer.app.features.lokal.LokalScreen
+import com.dinsplayer.app.features.onboarding.InitialSetupOverlay
+import com.dinsplayer.app.features.onboarding.ScreenTutorialDialog
+import com.dinsplayer.app.features.onboarding.activeMenuTutorial
+import com.dinsplayer.app.features.onboarding.markAllTutorialsSeen
+import com.dinsplayer.app.features.onboarding.markTutorialSeen
+import com.dinsplayer.app.features.onboarding.shouldShowInitialSetup
 import com.dinsplayer.app.features.playlist.PlaylistImportRequest
 import com.dinsplayer.app.features.playlist.PlaylistScreen
 import com.dinsplayer.app.features.setelan.SetelanScreen
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
@@ -88,9 +106,7 @@ private data class NavItem(
     val iconUnselected: ImageVector,
 )
 
-@Composable
-private fun localizedNavItems(): List<NavItem> {
-    val strings = com.dinsplayer.app.core.i18n.S
+private fun localizedNavItems(strings: com.dinsplayer.app.core.i18n.AppStrings): List<NavItem> {
     return listOf(
         NavItem(strings.navHome,     Icons.Filled.Home,              Icons.Outlined.Home),
         NavItem(strings.navLocal,    Icons.Filled.FolderOpen,        Icons.Outlined.FolderOpen),
@@ -99,6 +115,13 @@ private fun localizedNavItems(): List<NavItem> {
         NavItem(strings.navSettings, Icons.Filled.Settings,          Icons.Outlined.Settings),
     )
 }
+
+private data class ShellPrefsSnapshot(
+    val epgUrls: Set<String>?,
+    val initialSetupDone: Boolean,
+    val seenTutorialTabs: Set<String>,
+    val languageCode: String?,
+)
 
 @Composable
 fun MobileAppScreen(
@@ -113,10 +136,8 @@ fun MobileAppScreen(
     val hasActivePlaylist = playlistsState?.any { it.isActive } == true
     val canOpenLiveTv = playlistsState?.any { it.isActive } ?: true
 
-    // Gunakan remember (bukan rememberSaveable) supaya setelah language/RTL change,
-    // tab selalu mulai dari homeTab yang sesuai layout (TV → Live TV, HP → Beranda),
-    // kecuali dibuka lewat Share/Open-with agar langsung masuk ke tab Playlist.
-    var selectedTab by remember(homeTab) {
+    // Keep user's selected tab across phone rotation instead of resetting on homeTab changes.
+    var selectedTab by rememberSaveable {
         mutableIntStateOf(if (importRequest != null) TAB_PLAYLIST else homeTab)
     }
     // playlistId yang dipilih dari PlaylistScreen untuk di-load di LiveTV
@@ -134,9 +155,6 @@ fun MobileAppScreen(
         selectedTab
     }
 
-    val playerState by Media3Manager.state.collectAsState()
-    val currentTitle by Media3Manager.currentTitle.collectAsState()
-
     val backTarget = resolveBackTab(selectedTab, homeTab)
     BackHandler(enabled = backTarget != null) {
         backTarget?.let { selectedTab = it }
@@ -147,11 +165,47 @@ fun MobileAppScreen(
     }
 
     val ds = context.settingsDataStore
-    val epgUrlsPref by ds.data.collectAsState(initial = androidx.datastore.preferences.core.emptyPreferences())
-    val epgUrls = epgUrlsPref[com.dinsplayer.app.data.KEY_EPG_URLS]
-    
-    androidx.compose.runtime.LaunchedEffect(epgUrls) {
-        val urls = if (epgUrls.isNullOrEmpty()) com.dinsplayer.app.core.epg.EpgManager.defaultUrls.toSet() else epgUrls
+    val scope = rememberCoroutineScope()
+    val shellPrefsFlow = remember(ds) {
+        ds.data
+            .map { prefs ->
+                ShellPrefsSnapshot(
+                    epgUrls = prefs[KEY_EPG_URLS],
+                    initialSetupDone = prefs[KEY_INITIAL_SETUP_DONE] ?: false,
+                    seenTutorialTabs = prefs[KEY_SEEN_TUTORIAL_TABS] ?: emptySet(),
+                    languageCode = prefs[KEY_APP_LANGUAGE],
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val prefsState by shellPrefsFlow.collectAsState(initial = null)
+    val epgUrls = prefsState?.epgUrls
+    val prefsLoaded = prefsState != null
+    val initialSetupDone = prefsState?.initialSetupDone ?: false
+    val seenTutorialTabs = prefsState?.seenTutorialTabs ?: emptySet()
+    val currentLanguage = remember(prefsState?.languageCode) {
+        AppLanguage.fromCode(prefsState?.languageCode)
+    }
+
+    val showInitialSetup = shouldShowInitialSetup(
+        prefsLoaded = prefsLoaded,
+        initialSetupDone = initialSetupDone,
+        hasPendingImport = importRequest != null,
+    )
+    val activeTutorial = activeMenuTutorial(
+        prefsLoaded = prefsLoaded,
+        initialSetupDone = initialSetupDone,
+        hasPendingImport = importRequest != null,
+        hasBlockingDialog = showExitDialog || showInitialSetup,
+        effectiveTab = effectiveTab,
+        seenKeys = seenTutorialTabs,
+    )
+
+    androidx.compose.runtime.LaunchedEffect(prefsLoaded, epgUrls) {
+        if (!prefsLoaded) return@LaunchedEffect
+        // null means the user has never configured EPG URLs; an explicit emptySet means they
+        // intentionally removed all URLs and must not have defaults forced back on next launch.
+        val urls = epgUrls ?: com.dinsplayer.app.core.epg.EpgManager.defaultUrls.toSet()
         com.dinsplayer.app.core.epg.EpgManager.syncEpgs(urls)
     }
 
@@ -249,6 +303,47 @@ fun MobileAppScreen(
                 }
             )
         }
+
+        if (showInitialSetup) {
+            InitialSetupOverlay(
+                currentLanguage = currentLanguage,
+                playlistCount = playlistsState?.size ?: 0,
+                playlistsLoaded = playlistsState != null,
+                onSelectLanguage = { chosen ->
+                    AppLocaleState.currentLanguage = chosen
+                    scope.launch { ds.edit { it[KEY_APP_LANGUAGE] = chosen.code } }
+                },
+                onSkip = {
+                    scope.launch { ds.edit { it[KEY_INITIAL_SETUP_DONE] = true } }
+                },
+                onFinish = {
+                    scope.launch { ds.edit { it[KEY_INITIAL_SETUP_DONE] = true } }
+                },
+                onFinishAndOpenPlaylist = {
+                    scope.launch { ds.edit { it[KEY_INITIAL_SETUP_DONE] = true } }
+                    selectedTab = TAB_PLAYLIST
+                },
+            )
+        } else if (activeTutorial != null) {
+            ScreenTutorialDialog(
+                target = activeTutorial,
+                onGotIt = {
+                    scope.launch {
+                        ds.edit {
+                            it[KEY_SEEN_TUTORIAL_TABS] = markTutorialSeen(
+                                it[KEY_SEEN_TUTORIAL_TABS] ?: emptySet(),
+                                activeTutorial,
+                            )
+                        }
+                    }
+                },
+                onSkipAll = {
+                    scope.launch {
+                        ds.edit { it[KEY_SEEN_TUTORIAL_TABS] = markAllTutorialsSeen() }
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -279,7 +374,9 @@ private fun DinsBottomNav(
                     shape = navShape
                 )
         ) {
-            localizedNavItems().forEachIndexed { index, item ->
+            val strings = com.dinsplayer.app.core.i18n.S
+            val navItems = remember(strings) { localizedNavItems(strings) }
+            navItems.forEachIndexed { index, item ->
                 val selected = selectedIndex == index
                 val isLiveTv = index == TAB_LIVETV
                 val enabled  = !isLiveTv || hasLiveTv
@@ -335,7 +432,9 @@ private fun DinsRailNav(
         verticalArrangement = Arrangement.SpaceEvenly,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        localizedNavItems().forEachIndexed { index, item ->
+        val strings = com.dinsplayer.app.core.i18n.S
+        val navItems = remember(strings) { localizedNavItems(strings) }
+        navItems.forEachIndexed { index, item ->
             val selected = selectedIndex == index
             val isLiveTv = index == TAB_LIVETV
             val enabled  = !isLiveTv || hasLiveTv
@@ -435,6 +534,7 @@ private fun ExitConfirmDialog(
                     .clip(RoundedCornerShape(20.dp))
                     .background(BgDialog)
                     .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(20.dp))
+                    .pointerInput(Unit) { detectTapGestures { } }
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {

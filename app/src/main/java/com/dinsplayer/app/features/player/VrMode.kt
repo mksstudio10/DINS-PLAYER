@@ -31,5 +31,27 @@ enum class VrMode(
         title = "VR Split-Screen",
         subtitle = "Kacamata VR / Cardboard",
         description = "Layar terbagi dua (kiri & kanan) dengan pelacakan sensor untuk kacamata VR Box."
-    )
+    );
+
+    fun displayTitle(is360Detected: Boolean): String = if (is360Detected) {
+        title
+    } else {
+        when (this) {
+            NORMAL -> "Normal (2D)"
+            TOUCH -> "Bioskop Sentuh"
+            MOTION -> "Bioskop Sensor"
+            VR_SPLIT -> "Bioskop VR Box"
+        }
+    }
+
+    fun displayDescription(is360Detected: Boolean): String = if (is360Detected) {
+        description
+    } else {
+        when (this) {
+            NORMAL -> "Tampilan datar standar dengan kontrol rasio Fit/Fill/Zoom."
+            TOUCH -> "Layar lebar melengkung di ruang gelap. Geser jari untuk melihat sekitar."
+            MOTION -> "Layar bioskop di ruang gelap yang mengikuti gerakan giroskop ponsel."
+            VR_SPLIT -> "Tampilan bioskop stereo kiri & kanan untuk kacamata VR Box."
+        }
+    }
 }

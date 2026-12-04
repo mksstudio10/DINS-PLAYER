@@ -1,6 +1,7 @@
 package com.dinsplayer.app
 
 import com.dinsplayer.app.core.epg.EpgManager
+import com.dinsplayer.app.core.epg.EpgProgram
 import com.dinsplayer.app.core.epg.EpgUrlStatus
 import com.dinsplayer.app.core.epg.EpgUrlValidator
 import org.junit.Assert.assertEquals
@@ -100,5 +101,29 @@ class EpgTest {
         assertTrue(EpgUrlValidator.mapHttpStatusError(404).contains("404"))
         assertTrue(EpgUrlValidator.mapExceptionError(UnknownHostException("bad.host")).contains("Domain"))
         assertTrue(EpgUrlValidator.mapExceptionError(SocketTimeoutException()).contains("timed out"))
+    }
+
+    @Test
+    fun binarySearchFindsCurrentAndNextAcrossBoundariesAndOverlaps() {
+        val p1 = EpgProgram("News", "", 1_000L, 2_000L)
+        val p2 = EpgProgram("Sports", "", 2_000L, 3_000L)
+        val p3 = EpgProgram("Movie", "", 4_000L, 5_000L)
+        val schedule = listOf(p1, p2, p3)
+
+        assertNull(EpgManager.findCurrentProgram(emptyList(), 1_500L))
+        assertNull(EpgManager.findCurrentProgram(schedule, 999L))
+        assertEquals(p1, EpgManager.findCurrentProgram(schedule, 1_000L))
+        // Half-open boundary: at 2_000L p1 has ended and p2 is active.
+        assertEquals(p2 to p3, EpgManager.findCurrentAndNext(schedule, 2_000L))
+        // Gap between 3_000L and 4_000L.
+        assertEquals(null to null, EpgManager.findCurrentAndNext(schedule, 3_500L))
+        assertEquals(p3 to null, EpgManager.findCurrentAndNext(schedule, 4_500L))
+        assertNull(EpgManager.findCurrentProgram(schedule, 5_000L))
+
+        val nowMap = EpgManager.buildNowMap(
+            mapOf("ch1" to schedule, "ch2" to listOf(EpgProgram("Past", "", 100L, 500L))),
+            nowMillis = 2_500L,
+        )
+        assertEquals(mapOf("ch1" to p2), nowMap)
     }
 }

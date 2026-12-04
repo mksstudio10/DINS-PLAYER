@@ -59,6 +59,108 @@ class AppStringsTest {
             assertTrue(s.moreOptions.isNotBlank())
             assertTrue(s.selectServer.isNotBlank())
             assertTrue(s.allServersFailed.isNotBlank())
+
+            val onboardingTexts = listOf(
+                s.setupWelcomeTitle,
+                s.setupWelcomeSub,
+                s.setupReadyTitle,
+                s.setupReadyEmptyBody,
+                s.setupFeatureLiveTv,
+                s.setupFeatureMultiTv,
+                s.setupFeatureShare,
+                s.setupSkip,
+                s.setupNext,
+                s.setupAddPlaylistCta,
+                s.setupEnterAppCta,
+                s.tutorialBadge,
+                s.tutorialGotIt,
+                s.tutorialSkipAll,
+                s.tutHomeTitle,
+                s.tutHomeBullet1,
+                s.tutHomeBullet2,
+                s.tutHomeBullet3,
+                s.tutLocalTitle,
+                s.tutLocalBullet1,
+                s.tutLocalBullet2,
+                s.tutLocalBullet3,
+                s.tutLiveTvTitle,
+                s.tutLiveTvBullet1,
+                s.tutLiveTvBullet2,
+                s.tutLiveTvBullet3,
+                s.tutPlaylistTitle,
+                s.tutPlaylistBullet1,
+                s.tutPlaylistBullet2,
+                s.tutPlaylistBullet3,
+                s.tutSettingsTitle,
+                s.tutSettingsBullet1,
+                s.tutSettingsBullet2,
+                s.tutSettingsBullet3,
+                s.tutPlayerTitle,
+                s.tutPlayerBullet1,
+                s.tutPlayerBullet2,
+                s.tutPlayerBullet3,
+                s.replayGuideTitle,
+                s.replayGuideSub,
+                s.replayAction,
+                s.replayGuideDoneToast,
+                s.fmtSetupStep(1, 2),
+                s.fmtSetupReadyExistingBody(3),
+                s.sleepSchedule.groupSleepSchedule,
+                s.sleepSchedule.sleepModeTitle,
+                s.sleepSchedule.sleepModeOffSub,
+                s.sleepSchedule.sleepActionSet,
+                s.sleepSchedule.sleepTemplatesLabel,
+                s.sleepSchedule.sleepCustomLabel,
+                s.sleepSchedule.sleepHoursLabel,
+                s.sleepSchedule.sleepMinutesLabel,
+                s.sleepSchedule.sleepStartCustom,
+                s.sleepSchedule.sleepCancelTimer,
+                s.sleepSchedule.sleepExtend15m,
+                s.sleepSchedule.sleepActionWhenDone,
+                s.sleepSchedule.sleepActionStopOnly,
+                s.sleepSchedule.sleepActionStopOnlySub,
+                s.sleepSchedule.sleepActionCloseApp,
+                s.sleepSchedule.sleepActionCloseAppSub,
+                s.sleepSchedule.sleepStartedToast,
+                s.sleepSchedule.sleepCanceledToast,
+                s.sleepSchedule.powerScheduleTitle,
+                s.sleepSchedule.powerScheduleNoneSub,
+                s.sleepSchedule.scheduleOnTab,
+                s.sleepSchedule.scheduleOffTab,
+                s.sleepSchedule.scheduleEnableOn,
+                s.sleepSchedule.scheduleEnableOff,
+                s.sleepSchedule.scheduleRepeatLabel,
+                s.sleepSchedule.scheduleDaily,
+                s.sleepSchedule.scheduleWeekdays,
+                s.sleepSchedule.scheduleSpecificDate,
+                s.sleepSchedule.scheduleTimeLabel,
+                s.sleepSchedule.scheduleDateLabel,
+                s.sleepSchedule.scheduleDayLabel,
+                s.sleepSchedule.scheduleMonthLabel,
+                s.sleepSchedule.scheduleYearLabel,
+                s.sleepSchedule.scheduleSaveAction,
+                s.sleepSchedule.scheduleSavedToast,
+                s.sleepSchedule.scheduleDisabledToast,
+                s.sleepSchedule.scheduleInvalidDateToast,
+                s.sleepSchedule.scheduleExactAlarmHint,
+                s.sleepSchedule.scheduleExactAlarmAction,
+                s.sleepSchedule.scheduleOverlayHint,
+                s.sleepSchedule.scheduleOverlayAction,
+                s.sleepSchedule.scheduleStandbyNote,
+                s.sleepSchedule.scheduleOnNotifTitle,
+                s.sleepSchedule.scheduleOnNotifBody,
+                s.sleepSchedule.fmtSleepRemaining("15:00"),
+                s.sleepSchedule.fmtSleepMinutes(30),
+                s.sleepSchedule.fmtScheduleNext("22:00"),
+                s.sleepSchedule.fmtScheduleSummaryOn("07:00"),
+                s.sleepSchedule.fmtScheduleSummaryOff("23:00"),
+            ) + s.sleepSchedule.weekdayShorts
+            assertEquals("Expected 7 weekday shorts for ${lang.code}", 7, s.sleepSchedule.weekdayShorts.size)
+            onboardingTexts.forEach { text ->
+                assertTrue("Expected non-blank onboarding text for ${lang.code}", text.isNotBlank())
+                assertFalse("Unexpected em dash in onboarding text for ${lang.code}: $text", text.contains("\u2014"))
+            }
+
             assertEquals(AppLanguage.entries.size, s.languageNames.size)
             AppLanguage.entries.forEach { target ->
                 assertTrue(s.languageNames[target]?.isNotBlank() == true)
@@ -74,6 +176,8 @@ class AppStringsTest {
             assertTrue(s.fmtEpgActivePrograms(15).contains("15"))
             assertTrue(s.fmtSwitchingBackupServer(1, 2).let { it.contains("1") && it.contains("2") })
             assertTrue(s.fmtRetryingStream(1, 2).let { it.contains("1") && it.contains("2") })
+            assertTrue(s.fmtSetupStep(1, 2).let { it.contains("1") && it.contains("2") })
+            assertTrue(s.fmtSetupReadyExistingBody(4).contains("4"))
         }
     }
 

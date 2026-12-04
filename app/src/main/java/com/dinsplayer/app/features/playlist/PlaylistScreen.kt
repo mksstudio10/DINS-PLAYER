@@ -69,6 +69,8 @@ import com.dinsplayer.app.data.models.Playlist
 import com.dinsplayer.app.data.models.PlaylistType
 import com.dinsplayer.app.ui.theme.*
 import com.dinsplayer.app.core.network.FallbackDns
+import com.dinsplayer.app.core.network.PlaylistProtection
+import com.dinsplayer.app.core.network.UserAgents
 import kotlinx.coroutines.launch
 
 @Composable
@@ -81,7 +83,10 @@ fun PlaylistScreen(
     val dao = remember { AppDatabase.get(context).playlistDao() }
     val scope = rememberCoroutineScope()
 
-    val playlists by dao.observeAll().collectAsState(initial = emptyList())
+    val playlistsState by dao.observeAll().collectAsState(initial = null)
+    val playlists = playlistsState ?: emptyList()
+    val latestPlaylists by rememberUpdatedState(playlists)
+    val protectedKeys by PlaylistProtection.protectedKeys.collectAsState()
     var showAddChoiceDialog by remember { mutableStateOf(false) }
     var showWebServerDialog by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -136,8 +141,8 @@ fun PlaylistScreen(
     var reorderDirty by remember { mutableStateOf(false) }
 
     // Hanya sinkronisasi dari DB ketika tidak sedang drag/reorder DAN urutan tidak sedang dirty.
-    // Ini mencegah DB lama overwrite urutan lokal yang baru saja diubah user.
-    LaunchedEffect(playlists) {
+    // Keying on the flags too ensures localPlaylists resyncs immediately once dirty clears.
+    LaunchedEffect(playlists, draggingPlaylistId, tvReorderingId, reorderDirty) {
         if (draggingPlaylistId == null && tvReorderingId == null && !reorderDirty) {
             localPlaylists = playlists
         }
@@ -195,6 +200,17 @@ fun PlaylistScreen(
     BackHandler(enabled = tvReorderingId != null) {
         tvReorderingId = null
         commitPlaylistOrder()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (tvReorderingId != null || reorderDirty) {
+                val orderedIds = localPlaylists.map { it.id }
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    runCatching { dao.persistOrder(orderedIds) }
+                }
+            }
+        }
     }
 
     if (playlistToDelete != null) {
@@ -349,7 +365,11 @@ fun PlaylistScreen(
                 }
             }
 
-            if (playlists.isEmpty()) {
+            if (playlistsState == null) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = AccentBlue)
+                }
+            } else if (playlists.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, tint = TextMuted, modifier = Modifier.size(56.dp))
@@ -459,11 +479,11 @@ fun PlaylistScreen(
                                                 commitPlaylistOrder()
                                             },
                                             onDragCancel = {
-                                                // Batalkan drag: kembalikan urutan dari snapshot sebelum drag
+                                                // Batalkan drag: kembalikan urutan dari snapshot terbaru DB
                                                 draggingPlaylistId = null
                                                 draggingOffsetY = 0f
                                                 reorderDirty = false
-                                                localPlaylists = playlists
+                                                localPlaylists = latestPlaylists
                                             }
                                         )
                                     }
@@ -473,8 +493,10 @@ fun PlaylistScreen(
                             )
 
                         Box(modifier = cardWrapperModifier) {
+                            val isCardProtected = PlaylistProtection.playlistKey(playlist)?.let { it in protectedKeys } == true
                             PlaylistCard(
                                 playlist = playlist,
+                                isProtected = isCardProtected,
                                 isDragging = isDragging,
                                 canReorder = filteredPlaylists.size > 1,
                                 isTvReordering = isTvReordering,
@@ -573,9 +595,11 @@ fun PlaylistScreen(
                 scope.launch {
                     val shouldBeActive = playlists.isEmpty() || newPlaylist.isActive
                     val nextTopOrder = (playlists.minOfOrNull { it.sortOrder } ?: 0) - 1
-                    val insertedId = dao.insert(newPlaylist.copy(isActive = shouldBeActive, sortOrder = nextTopOrder))
-                    if (insertedId > 0L && shouldBeActive) {
-                        dao.setActiveExclusive(insertedId)
+                    val candidate = newPlaylist.copy(isActive = shouldBeActive, sortOrder = nextTopOrder)
+                    if (shouldBeActive) {
+                        dao.insertAndActivate(candidate)
+                    } else {
+                        dao.insert(candidate)
                     }
                 }
             }
@@ -603,9 +627,11 @@ fun PlaylistScreen(
                             // Mode tambah baru
                             val shouldBeActive = playlists.isEmpty() || newPlaylist.isActive
                             val nextTopOrder = (playlists.minOfOrNull { it.sortOrder } ?: 0) - 1
-                            val insertedId = dao.insert(newPlaylist.copy(isActive = shouldBeActive, sortOrder = nextTopOrder))
-                            if (insertedId > 0L && shouldBeActive) {
-                                dao.setActiveExclusive(insertedId)
+                            val candidate = newPlaylist.copy(isActive = shouldBeActive, sortOrder = nextTopOrder)
+                            if (shouldBeActive) {
+                                dao.insertAndActivate(candidate)
+                            } else {
+                                dao.insert(candidate)
                             }
                         }
                         isSaving = false
@@ -625,6 +651,7 @@ private const val MAX_PLAYLIST_BYTES = 20L * 1024 * 1024
 @Composable
 private fun PlaylistCard(
     playlist: Playlist,
+    isProtected: Boolean = false,
     isDragging: Boolean,
     canReorder: Boolean,
     isTvReordering: Boolean,
@@ -727,6 +754,30 @@ private fun PlaylistCard(
                         Text(com.dinsplayer.app.core.i18n.S.active, style = MaterialTheme.typography.labelSmall.copy(color = ColorSuccess), modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                     }
                 }
+                if (isProtected) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = CinemaGold.copy(alpha = 0.16f)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                tint = CinemaGold,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "VVIP",
+                                style = MaterialTheme.typography.labelSmall.copy(color = CinemaGold, fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+                }
             }
             if (wideNav || srcNotBlank(playlist)) {
                 Spacer(Modifier.height(2.dp))
@@ -741,10 +792,11 @@ private fun PlaylistCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            val src = playlist.source.ifBlank { playlist.serverUrl }
-            if (src.isNotBlank()) {
+            val rawSrc = playlist.source.ifBlank { playlist.serverUrl }
+            val displaySrc = if (isProtected && rawSrc.isNotBlank()) "Sumber VVIP dilindungi" else rawSrc
+            if (displaySrc.isNotBlank()) {
                 Text(
-                    text = if (!wideNav) "${playlist.type.name} - $src" else src,
+                    text = if (!wideNav) "${playlist.type.name} - $displaySrc" else displaySrc,
                     style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
@@ -957,9 +1009,17 @@ private fun PlaylistCard(
                     )
                 }
                 Box {
+                    val editMenuFocusRequester = remember { FocusRequester() }
+                    LaunchedEffect(showOverflowMenu) {
+                        if (showOverflowMenu) {
+                            delay(50L)
+                            runCatching { editMenuFocusRequester.requestFocus() }
+                        }
+                    }
+
                     IconButton(
                         onClick = { showOverflowMenu = true },
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(44.dp).tvFocusRing(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.MoreVert,
@@ -973,13 +1033,34 @@ private fun PlaylistCard(
                         onDismissRequest = { showOverflowMenu = false },
                         containerColor = BgDialog
                     ) {
+                        var isEditFocused by remember { mutableStateOf(false) }
+                        var isDeleteFocused by remember { mutableStateOf(false) }
+
                         DropdownMenuItem(
-                            text = { Text(com.dinsplayer.app.core.i18n.S.edit, color = TextPrimary) },
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .defaultMinSize(minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isEditFocused) AccentBlue.copy(alpha = 0.28f) else Color.Transparent)
+                                .border(
+                                    width = if (isEditFocused) 2.5.dp else 0.dp,
+                                    color = if (isEditFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .focusRequester(editMenuFocusRequester)
+                                .onFocusChanged { isEditFocused = it.isFocused || it.hasFocus },
+                            text = {
+                                Text(
+                                    com.dinsplayer.app.core.i18n.S.edit,
+                                    color = if (isEditFocused) Color.White else TextPrimary,
+                                    fontWeight = if (isEditFocused) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.Filled.Edit,
                                     contentDescription = null,
-                                    tint = TextSecondary,
+                                    tint = if (isEditFocused) Color.White else TextSecondary,
                                     modifier = Modifier.size(18.dp)
                                 )
                             },
@@ -989,12 +1070,29 @@ private fun PlaylistCard(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text(com.dinsplayer.app.core.i18n.S.delete, color = ColorError) },
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .defaultMinSize(minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isDeleteFocused) ColorError.copy(alpha = 0.22f) else Color.Transparent)
+                                .border(
+                                    width = if (isDeleteFocused) 2.5.dp else 0.dp,
+                                    color = if (isDeleteFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .onFocusChanged { isDeleteFocused = it.isFocused || it.hasFocus },
+                            text = {
+                                Text(
+                                    com.dinsplayer.app.core.i18n.S.delete,
+                                    color = if (isDeleteFocused) Color.White else ColorError,
+                                    fontWeight = if (isDeleteFocused) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.Filled.Delete,
                                     contentDescription = null,
-                                    tint = ColorError,
+                                    tint = if (isDeleteFocused) Color.White else ColorError,
                                     modifier = Modifier.size(18.dp)
                                 )
                             },
@@ -1053,6 +1151,15 @@ private fun AddPlaylistDialog(
     var testResult by remember { mutableStateOf<Boolean?>(null) }
     var testMessage by remember { mutableStateOf("") }
     var duplicateError by remember { mutableStateOf("") }
+    val protectedKeysSnapshot by PlaylistProtection.protectedKeys.collectAsState()
+    var isPremiumProtected by remember {
+        mutableStateOf(playlistToEdit?.let { PlaylistProtection.isProtected(it) } == true)
+    }
+    LaunchedEffect(selectedType, urlOrRaw, serverUrl, username, currentUserAgent, protectedKeysSnapshot) {
+        isPremiumProtected = UserAgents.isPremium(currentUserAgent) ||
+            (selectedType == 0 && PlaylistProtection.isProtectedM3uUrl(urlOrRaw)) ||
+            (selectedType == 1 && PlaylistProtection.isProtectedXtream(serverUrl, username))
+    }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -1132,9 +1239,8 @@ private fun AddPlaylistDialog(
                     }
                 } catch (e: Exception) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        urlOrRaw = uri.toString()
                         testResult = false
-                        testMessage = "❌ Gagal memproses file: ${e.message}"
+                        testMessage = "Gagal memproses file: ${e.message}"
                     }
                 }
             }
@@ -1174,69 +1280,49 @@ private fun AddPlaylistDialog(
             try {
                 if (selectedType == 1) { // Xtream
                     val ua = currentUserAgent.takeIf { it.isNotBlank() && it != "EMPTY_UA" }
-                        ?: "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.60 Mobile Safari/537.36"
-                    val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        try {
-                            val client = FallbackDns.configure(
-                                okhttp3.OkHttpClient.Builder()
-                                    .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                                    .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                            ).build()
-                            val testUrl = "${serverUrl.trimEnd('/')}/player_api.php?username=${android.net.Uri.encode(username)}&password=${android.net.Uri.encode(password)}"
-                            val req = okhttp3.Request.Builder().url(testUrl).header("User-Agent", ua).build()
-                            val response = client.newCall(req).execute()
-                            if (!response.isSuccessful) {
-                                response.body?.close()
-                                return@withContext Pair(false, "HTTP ${response.code}: Gagal akses panel")
-                            }
-                            val bodyStr = response.use { it.body?.string() } ?: ""
-                            val parsed = org.json.JSONTokener(bodyStr).nextValue()
-                            if (parsed is org.json.JSONObject && parsed.has("user_info")) {
-                                val status = parsed.getJSONObject("user_info").optString("status", "")
-                                if (status.equals("Active", ignoreCase = true)) {
-                                    Pair(true, "✅ Login sukses! Status akun: Active")
-                                } else {
-                                    Pair(false, "⚠️ Akun tidak aktif (Status: $status)")
-                                }
-                            } else {
-                                Pair(false, "❌ Respon server tidak valid atau otentikasi gagal")
-                            }
-                        } catch (e: Exception) {
-                            Pair(false, "❌ Gagal terhubung: ${e.message?.take(60)}")
-                        }
+                    val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        PlaylistProtection.probeXtream(
+                            serverUrl = serverUrl,
+                            username = username,
+                            password = password,
+                            preferredUa = ua,
+                            context = context,
+                        )
                     }
-                    testResult = result.first
-                    testMessage = result.second
+                    isPremiumProtected = res.isPremiumOnly
+                    testResult = res.ok
+                    testMessage = res.message
                     isTesting = false
                     return@launch
                 }
                 
                 // M3U logic: Local file, URI, or Raw Text
-                if (urlOrRaw.startsWith("content://") || urlOrRaw.startsWith("file://") || urlOrRaw.startsWith("/")) {
+                val trimmedSource = urlOrRaw.trim()
+                if (trimmedSource.startsWith("content://") || trimmedSource.startsWith("file://") || trimmedSource.startsWith("/")) {
                     val testPair = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         try {
-                            val sample = if (urlOrRaw.startsWith("content://")) {
-                                val uri = android.net.Uri.parse(urlOrRaw)
+                            val sample = if (trimmedSource.startsWith("content://")) {
+                                val uri = android.net.Uri.parse(trimmedSource)
                                 context.contentResolver.openInputStream(uri)?.use { stream ->
                                     stream.bufferedReader(Charsets.UTF_8).use { r ->
                                         (1..25).mapNotNull { r.readLine() }.joinToString("\n")
                                     }
                                 } ?: ""
                             } else {
-                                val file = java.io.File(urlOrRaw.removePrefix("file://"))
-                                if (!file.exists()) return@withContext Pair(false, "❌ File tidak ditemukan di perangkat")
+                                val file = java.io.File(trimmedSource.removePrefix("file://"))
+                                if (!file.exists()) return@withContext Pair(false, "File tidak ditemukan di perangkat")
                                 file.bufferedReader(Charsets.UTF_8).use { r ->
                                     (1..25).mapNotNull { r.readLine() }.joinToString("\n")
                                 }
                             }
                             val isM3u = sample.contains("#EXTM3U") || sample.contains("#EXTINF:")
                             if (isM3u) {
-                                Pair(true, "✅ File M3U valid dan siap digunakan")
+                                Pair(true, "File M3U valid dan siap digunakan")
                             } else {
-                                Pair(false, "⚠️ Format file bukan M3U standard (#EXTM3U/#EXTINF tidak ditemukan)")
+                                Pair(false, "Format file bukan M3U standard (#EXTM3U/#EXTINF tidak ditemukan)")
                             }
                         } catch (e: Exception) {
-                            Pair(false, "❌ Gagal membaca file: ${e.message?.take(60)}")
+                            Pair(false, "Gagal membaca file: ${e.message?.take(60)}")
                         }
                     }
                     testResult = testPair.first
@@ -1244,50 +1330,26 @@ private fun AddPlaylistDialog(
                     isTesting = false
                     return@launch
                 }
-                if (!urlOrRaw.startsWith("http")) {
-                    val isM3u = urlOrRaw.contains("#EXTM3U") || urlOrRaw.contains("#EXTINF:")
+                if (!trimmedSource.startsWith("http://", ignoreCase = true) &&
+                    !trimmedSource.startsWith("https://", ignoreCase = true)
+                ) {
+                    val isM3u = trimmedSource.contains("#EXTM3U") || trimmedSource.contains("#EXTINF:")
                     testResult = isM3u
-                    testMessage = if (isM3u) "✅ Isi raw M3U valid" else "⚠️ Format raw M3U tidak valid"
+                    testMessage = if (isM3u) "Isi raw M3U valid" else "Format raw M3U tidak valid"
                     isTesting = false
                     return@launch
                 }
-                val ua = currentUserAgent
-                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    val client = FallbackDns.configure(
-                        okhttp3.OkHttpClient.Builder()
-                            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                            .followRedirects(true)
-                            .followSslRedirects(true)
-                    ).build()
-                    val reqBuilder = okhttp3.Request.Builder().url(urlOrRaw.trim())
-                    if (ua.isNotBlank() && ua != "EMPTY_UA") reqBuilder.header("User-Agent", ua)
-                    try {
-                        val response = client.newCall(reqBuilder.build()).execute()
-                        if (!response.isSuccessful) {
-                            return@withContext Pair(false, "HTTP ${response.code}: Server menolak request")
-                        }
-                        val source = response.body?.source()
-                        source?.request(4096L)
-                        val peek = source?.buffer?.snapshot()?.utf8() ?: ""
-                        response.close()
-                        
-                        val trimmed = peek.trimStart()
-                        val isM3u = trimmed.startsWith("#EXTM3U") || trimmed.contains("#EXTINF:")
-                        val isTxt = trimmed.lines().take(10).any {
-                            it.trim().startsWith("http://") || it.trim().startsWith("https://")
-                        }
-                        when {
-                            isM3u  -> Pair(true,  "✅ Format M3U valid — siap digunakan\n\nSnippet:\n${trimmed.take(150)}...")
-                            isTxt  -> Pair(true,  "✅ Format daftar URL valid")
-                            else   -> Pair(false, "⚠️ URL bisa diakses tapi isinya bukan playlist M3U\n\nSnippet:\n${trimmed.take(100)}...")
-                        }
-                    } catch (e: Exception) {
-                        Pair(false, "❌ Gagal terhubung: ${e.message?.take(60)}")
-                    }
+                val ua = currentUserAgent.takeIf { it.isNotBlank() && it != "EMPTY_UA" }
+                val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    PlaylistProtection.probeM3uUrl(
+                        url = trimmedSource,
+                        preferredUa = ua,
+                        context = context,
+                    )
                 }
-                testResult = result.first
-                testMessage = result.second
+                isPremiumProtected = res.isPremiumOnly
+                testResult = res.ok
+                testMessage = res.message
             } catch (e: Exception) {
                 testResult = false
                 testMessage = "❌ Error: ${e.message?.take(60)}"
@@ -1302,45 +1364,60 @@ private fun AddPlaylistDialog(
             android.widget.Toast.makeText(context, "Nama dan Link/Isi M3U wajib diisi!", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
+        if (isPremiumProtected || UserAgents.isPremium(currentUserAgent)) {
+            isPremiumProtected = true
+            android.widget.Toast.makeText(context, PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
         
         coroutineScope.launch {
             try {
                 android.widget.Toast.makeText(context, "Mulai mengunduh playlist...", android.widget.Toast.LENGTH_SHORT).show()
-                val isUrl = urlOrRaw.trim().startsWith("http://") || urlOrRaw.trim().startsWith("https://")
+                val trimmedSource = urlOrRaw.trim()
+                val isUrl = trimmedSource.startsWith("http://", ignoreCase = true) ||
+                    trimmedSource.startsWith("https://", ignoreCase = true)
                 val contentToSave = if (isUrl) {
+                    val downloadRes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        PlaylistProtection.fetchM3uForDeviceDownload(
+                            url = trimmedSource,
+                            preferredUa = currentUserAgent,
+                            context = context,
+                        )
+                    }
+                    when (downloadRes) {
+                        is PlaylistProtection.SafeDownloadResult.Allowed -> downloadRes.content
+                        is PlaylistProtection.SafeDownloadResult.BlockedPremiumOnly -> {
+                            isPremiumProtected = true
+                            android.widget.Toast.makeText(
+                                context,
+                                PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE,
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                            return@launch
+                        }
+                        is PlaylistProtection.SafeDownloadResult.Failed -> throw Exception(downloadRes.reason)
+                    }
+                } else if (trimmedSource.startsWith("/") || trimmedSource.startsWith("file://") || trimmedSource.startsWith("content://")) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        val client = FallbackDns.configure(
-                            okhttp3.OkHttpClient.Builder()
-                                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                                .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
-                                .callTimeout(150, java.util.concurrent.TimeUnit.SECONDS)
-                                .followRedirects(true)
-                                .followSslRedirects(true)
-                        ).build()
-                        val reqBuilder = okhttp3.Request.Builder().url(urlOrRaw.trim())
-                        val ua = currentUserAgent
-                        if (ua.isNotBlank()) reqBuilder.header("User-Agent", ua)
-                        val response = client.newCall(reqBuilder.build()).execute()
-                        if (!response.isSuccessful) throw Exception("Gagal mengunduh: HTTP ${response.code}")
-                        val contentLength = response.body?.contentLength() ?: -1L
-                        if (contentLength > 50_000_000L) throw Exception("File terlalu besar (>50 MB), tidak dapat disimpan")
-                        response.body?.string() ?: throw Exception("Body kosong")
+                        if (trimmedSource.startsWith("content://")) {
+                            context.contentResolver.openInputStream(android.net.Uri.parse(trimmedSource))
+                                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                ?: throw Exception("Gagal membaca isi file lokal")
+                        } else {
+                            java.io.File(trimmedSource.removePrefix("file://")).readText(Charsets.UTF_8)
+                        }
                     }
                 } else {
-                    urlOrRaw
+                    trimmedSource
                 }
                 
-                val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-                val appDir = java.io.File(downloadsDir, "dinsplayer")
-                if (!appDir.exists()) appDir.mkdirs()
-                
-                val safeName = name.replace("[^a-zA-Z0-9.-]".toRegex(), "_").takeIf { it.isNotBlank() } ?: "playlist"
-                val file = java.io.File(appDir, "$safeName.m3u")
-                file.writeText(contentToSave)
-                
-                android.widget.Toast.makeText(context, "✅ Berhasil disimpan di Downloads/dinsplayer/$safeName.m3u", android.widget.Toast.LENGTH_LONG).show()
+                val savedPath = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    PlaylistDownloads.saveM3u(context, name, contentToSave)
+                }
+
+                android.widget.Toast.makeText(context, "Berhasil disimpan di $savedPath", android.widget.Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                android.widget.Toast.makeText(context, "❌ Gagal menyimpan: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(context, "Gagal menyimpan: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -1560,6 +1637,7 @@ private fun AddPlaylistDialog(
                 )
 
                 // Custom Headers accordion
+                var isHeadersHeaderFocused by remember { mutableStateOf(false) }
                 androidx.compose.material3.Surface(
                     color = Color.White.copy(alpha = 0.06f),
                     shape = RoundedCornerShape(12.dp),
@@ -1569,6 +1647,18 @@ private fun AddPlaylistDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 46.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isHeadersHeaderFocused) Color.White.copy(alpha = 0.20f)
+                                    else Color.Transparent
+                                )
+                                .border(
+                                    width = if (isHeadersHeaderFocused) 2.5.dp else 1.dp,
+                                    color = if (isHeadersHeaderFocused) Color.White else Color.White.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .onFocusChanged { isHeadersHeaderFocused = it.isFocused || it.hasFocus }
                                 .clickable { showCustomHeaders = !showCustomHeaders }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1581,13 +1671,22 @@ private fun AddPlaylistDialog(
                                 Icon(
                                     Icons.Default.Code,
                                     contentDescription = null,
-                                    tint = if (customHeaders.isNotBlank()) AccentBlue else TextSecondary,
+                                    tint = when {
+                                        isHeadersHeaderFocused -> Color.White
+                                        customHeaders.isNotBlank() -> AccentBlue
+                                        else -> TextSecondary
+                                    },
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
                                     "Custom Headers",
-                                    color = if (customHeaders.isNotBlank()) AccentBlue else TextSecondary,
-                                    fontSize = 13.sp
+                                    color = when {
+                                        isHeadersHeaderFocused -> Color.White
+                                        customHeaders.isNotBlank() -> AccentBlue
+                                        else -> TextSecondary
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isHeadersHeaderFocused) FontWeight.SemiBold else FontWeight.Normal,
                                 )
                                 if (customHeaders.isNotBlank()) {
                                     val lineCount = customHeaders.lines().count { it.contains(":") }
@@ -1601,7 +1700,7 @@ private fun AddPlaylistDialog(
                             Icon(
                                 if (showCustomHeaders) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                 contentDescription = null,
-                                tint = TextSecondary,
+                                tint = if (isHeadersHeaderFocused) Color.White else TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -1611,45 +1710,57 @@ private fun AddPlaylistDialog(
                             enter = androidx.compose.animation.expandVertically(),
                             exit = androidx.compose.animation.shrinkVertically()
                         ) {
-                            Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp)) {
+                            Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 14.dp)) {
                                 Text(
                                     "Satu header per baris, format: Nama: Nilai",
                                     color = TextSecondary,
                                     fontSize = 11.sp,
                                     modifier = Modifier.padding(bottom = 8.dp)
                                 )
-                                DpadTextInputGuard { _, readOnly, interactionSource, guardModifier, _ ->
-                                    androidx.compose.material3.OutlinedTextField(
-                                        value = customHeaders,
-                                        onValueChange = { customHeaders = it },
-                                        readOnly = readOnly,
-                                        interactionSource = interactionSource,
+                                var isHeadersFieldFocused by remember { mutableStateOf(false) }
+                                DpadTextInputGuard { isEditing, readOnly, interactionSource, guardModifier, _ ->
+                                    val isFieldActive = isHeadersFieldFocused || isEditing
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(110.dp)
-                                            .tvFocusRing(RoundedCornerShape(10.dp))
-                                            .then(guardModifier),
-                                        placeholder = {
-                                            Text(
-                                                "X-Forwarded-For: 1.2.3.4\nReferer: https://site.com\nAuthorization: Bearer token",
-                                                style = androidx.compose.ui.text.TextStyle(
-                                                    color = TextSecondary.copy(alpha = 0.5f),
-                                                    fontSize = 11.sp
-                                                )
+                                            .border(
+                                                width = if (isFieldActive) 2.5.dp else 0.dp,
+                                                color = if (isFieldActive) Color.White else Color.Transparent,
+                                                shape = RoundedCornerShape(10.dp)
                                             )
-                                        },
-                                        textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 12.sp),
-                                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = AccentBlue,
-                                            unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
-                                            cursorColor = AccentBlue,
-                                            focusedTextColor = Color.White,
-                                            unfocusedTextColor = Color.White,
-                                            unfocusedContainerColor = Color.White.copy(alpha = 0.05f),
-                                            focusedContainerColor = Color.White.copy(alpha = 0.08f),
-                                        ),
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
+                                    ) {
+                                        androidx.compose.material3.OutlinedTextField(
+                                            value = customHeaders,
+                                            onValueChange = { customHeaders = it },
+                                            readOnly = readOnly,
+                                            interactionSource = interactionSource,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(110.dp)
+                                                .onFocusChanged { isHeadersFieldFocused = it.isFocused || it.hasFocus }
+                                                .then(guardModifier),
+                                            placeholder = {
+                                                Text(
+                                                    "X-Forwarded-For: 1.2.3.4\nReferer: https://site.com\nAuthorization: Bearer token",
+                                                    style = androidx.compose.ui.text.TextStyle(
+                                                        color = TextSecondary.copy(alpha = 0.5f),
+                                                        fontSize = 11.sp
+                                                    )
+                                                )
+                                            },
+                                            textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 12.sp),
+                                            colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = Color.White,
+                                                unfocusedBorderColor = if (isFieldActive) Color.White else Color.White.copy(alpha = 0.20f),
+                                                cursorColor = AccentBlue,
+                                                focusedTextColor = Color.White,
+                                                unfocusedTextColor = Color.White,
+                                                unfocusedContainerColor = if (isFieldActive) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.05f),
+                                                focusedContainerColor = Color.White.copy(alpha = 0.18f),
+                                            ),
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1691,50 +1802,100 @@ private fun AddPlaylistDialog(
                 }
 
                 if (testResult != null) {
-                    Box(
+                    val isProtectedSuccess = testResult == true && isPremiumProtected
+                    val bannerFill = when {
+                        isProtectedSuccess -> CinemaGold.copy(alpha = 0.12f)
+                        testResult == true -> AccentBlue.copy(alpha = 0.10f)
+                        else -> ColorError.copy(alpha = 0.10f)
+                    }
+                    val bannerBorder = when {
+                        isProtectedSuccess -> CinemaGold.copy(alpha = 0.40f)
+                        testResult == true -> AccentBlue.copy(alpha = 0.40f)
+                        else -> ColorError.copy(alpha = 0.40f)
+                    }
+                    val bannerTint = when {
+                        isProtectedSuccess -> CinemaGold
+                        testResult == true -> AccentBlue
+                        else -> ColorError
+                    }
+                    val bannerIcon = when {
+                        isProtectedSuccess -> Icons.Filled.Lock
+                        testResult == true -> Icons.Default.CheckCircle
+                        else -> Icons.Default.Warning
+                    }
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(
-                                if (testResult == true) AccentBlue.copy(0.1f) else ColorError.copy(0.1f),
-                                RoundedCornerShape(8.dp)
-                            )
-                            .border(1.dp, if (testResult == true) AccentBlue.copy(0.4f) else ColorError.copy(0.4f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(bannerFill)
+                            .border(1.dp, bannerBorder, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(verticalAlignment = Alignment.Top) {
-                            Icon(
-                                if (testResult == true) Icons.Default.CheckCircle else Icons.Default.Warning,
-                                contentDescription = null,
-                                tint = if (testResult == true) AccentBlue else ColorError,
-                                modifier = Modifier.size(16.dp).padding(top = 2.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(testMessage, color = if (testResult == true) AccentBlue else ColorError, fontSize = 11.sp)
-                        }
+                        Icon(
+                            bannerIcon,
+                            contentDescription = null,
+                            tint = bannerTint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = testMessage,
+                            color = bannerTint,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
                     }
                 }
                 
                 if (selectedType == 0 && playlistToEdit == null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    var isDownloadFocused by remember { mutableStateOf(false) }
-                    OutlinedButton(
-                        onClick = { handleDownloadToDevice() },
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = if (isDownloadFocused) Color.White else AccentBlue,
-                            containerColor = if (isDownloadFocused) Color.White.copy(alpha = 0.15f) else Color.Transparent
-                        ),
-                        border = androidx.compose.foundation.BorderStroke(
-                            if (isDownloadFocused) 2.5.dp else 1.dp,
-                            if (isDownloadFocused) Color.White else AccentBlue
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { isDownloadFocused = it.isFocused || it.hasFocus }
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(com.dinsplayer.app.core.i18n.S.downloadM3u, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    if (isPremiumProtected) {
+                        if (testResult != true) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CinemaGold.copy(alpha = 0.12f))
+                                    .border(1.dp, CinemaGold.copy(alpha = 0.40f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    tint = CinemaGold,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE,
+                                    color = CinemaGold,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                )
+                            }
+                        }
+                    } else {
+                        var isDownloadFocused by remember { mutableStateOf(false) }
+                        OutlinedButton(
+                            onClick = { handleDownloadToDevice() },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = if (isDownloadFocused) Color.White else AccentBlue,
+                                containerColor = if (isDownloadFocused) Color.White.copy(alpha = 0.15f) else Color.Transparent
+                            ),
+                            border = androidx.compose.foundation.BorderStroke(
+                                if (isDownloadFocused) 2.5.dp else 1.dp,
+                                if (isDownloadFocused) Color.White else AccentBlue
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { isDownloadFocused = it.isFocused || it.hasFocus }
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(com.dinsplayer.app.core.i18n.S.downloadM3u, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        }
                     }
                 }
 
@@ -1760,19 +1921,21 @@ private fun AddPlaylistDialog(
                     var isSaveFocused by remember { mutableStateOf(false) }
                     Button(
                         onClick = {
+                            val trimmedServer = serverUrl.trim()
+                            val trimmedSourceInput = urlOrRaw.trim()
                             val sourceValid = when (selectedType) {
-                                0 -> urlOrRaw.isNotBlank()
-                                1 -> serverUrl.startsWith("http") && username.isNotBlank()
+                                0 -> trimmedSourceInput.isNotBlank()
+                                1 -> trimmedServer.startsWith("http") && username.isNotBlank()
                                 else -> false
                             }
                             if (name.isBlank() || !sourceValid) {
                                 val missing = buildList {
                                     if (name.isBlank()) add("Nama Alias")
                                     if (selectedType == 0) {
-                                        if (urlOrRaw.isBlank()) add("URL atau Isi Raw M3U")
+                                        if (trimmedSourceInput.isBlank()) add("URL atau Isi Raw M3U")
                                     } else {
-                                        if (serverUrl.isBlank()) add("URL Server Xtream")
-                                        else if (!serverUrl.startsWith("http")) add("URL Server Xtream (harus diawali http:// atau https://)")
+                                        if (trimmedServer.isBlank()) add("URL Server Xtream")
+                                        else if (!trimmedServer.startsWith("http")) add("URL Server Xtream (harus diawali http:// atau https://)")
                                         if (username.isBlank()) add("Username")
                                     }
                                 }
@@ -1782,8 +1945,8 @@ private fun AddPlaylistDialog(
                                 if (isWideNav) {
                                     val firstMissingRequester = when {
                                         name.isBlank() -> nameFocusRequester
-                                        selectedType == 0 && urlOrRaw.isBlank() -> urlFocusRequester
-                                        selectedType == 1 && (serverUrl.isBlank() || !serverUrl.startsWith("http")) -> serverUrlFocusRequester
+                                        selectedType == 0 && trimmedSourceInput.isBlank() -> urlFocusRequester
+                                        selectedType == 1 && (trimmedServer.isBlank() || !trimmedServer.startsWith("http")) -> serverUrlFocusRequester
                                         selectedType == 1 && username.isBlank() -> usernameFocusRequester
                                         else -> null
                                     }
@@ -1794,11 +1957,11 @@ private fun AddPlaylistDialog(
                                 return@Button
                             }
                             if (name.isNotBlank() && sourceValid) {
-                                val trimmedSource = urlOrRaw.trim()
+                                val trimmedSource = trimmedSourceInput
                                 // Normalisasi URL sebelum bandingkan (lowercase, tanpa trailing slash)
                                 fun String.normalizeUrl() = this.trim().trimEnd('/').lowercase()
                                 val normalizedSource = trimmedSource.normalizeUrl()
-                                val normalizedServer = serverUrl.trimEnd('/').normalizeUrl()
+                                val normalizedServer = trimmedServer.trimEnd('/').normalizeUrl()
                                 val normalizedUser = username.trim()
 
                                 val duplicate = existingPlaylists.find { p ->
@@ -1826,22 +1989,30 @@ private fun AddPlaylistDialog(
                                     trimmedSource.startsWith("/") || trimmedSource.startsWith("file://") -> PlaylistType.M3U_FILE
                                     else -> PlaylistType.M3U_URL
                                 }
-                                val finalUa = currentUserAgent.trim().takeIf { it.isNotBlank() } ?: ""
+                                val rawFinalUa = currentUserAgent.trim().takeIf { it.isNotBlank() } ?: ""
+                                val finalUa = if (UserAgents.isPremium(rawFinalUa)) "" else rawFinalUa
                                 val isXtream = finalType == PlaylistType.XTREAM
-                                onAdd(Playlist(
+                                val savedPlaylist = Playlist(
                                     id            = playlistToEdit?.id ?: 0L,
                                     name          = name.trim(),
                                     type          = finalType,
                                     source        = if (isXtream) "" else trimmedSource,
                                     username      = if (isXtream) username.trim() else "",
                                     password      = if (isXtream) password else "",
-                                    serverUrl     = if (isXtream) serverUrl.trimEnd('/') else "",
+                                    serverUrl     = if (isXtream) serverUrl.trim().trimEnd('/') else "",
                                     userAgent     = finalUa,
                                     customHeaders = customHeaders.trim(),
+                                    channelCount  = playlistToEdit?.channelCount ?: 0,
+                                    vodCount      = playlistToEdit?.vodCount ?: 0,
+                                    lastRefreshed = playlistToEdit?.lastRefreshed ?: 0L,
                                     isActive      = playlistToEdit?.isActive ?: true,
                                     addedAt       = playlistToEdit?.addedAt ?: System.currentTimeMillis(),
                                     sortOrder     = playlistToEdit?.sortOrder ?: 0
-                                ))
+                                )
+                                if (isPremiumProtected || UserAgents.isPremium(rawFinalUa)) {
+                                    PlaylistProtection.markProtected(context, savedPlaylist)
+                                }
+                                onAdd(savedPlaylist)
                             }
                         },
                         modifier = Modifier

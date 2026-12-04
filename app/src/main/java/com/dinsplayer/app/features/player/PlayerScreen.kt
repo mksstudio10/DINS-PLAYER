@@ -64,12 +64,20 @@ import com.dinsplayer.app.features.multistream.MultiPlayerActivity
 import com.dinsplayer.app.data.KEY_AUDIO_SYNC
 import com.dinsplayer.app.data.KEY_BUFFER_SIZE
 import com.dinsplayer.app.data.KEY_HW_DECODING
+import com.dinsplayer.app.data.KEY_INITIAL_SETUP_DONE
+import com.dinsplayer.app.data.KEY_SEEN_TUTORIAL_TABS
 import com.dinsplayer.app.data.settingsDataStore
+import com.dinsplayer.app.features.onboarding.ScreenTutorialDialog
+import com.dinsplayer.app.features.onboarding.TutorialTarget
+import com.dinsplayer.app.features.onboarding.markAllTutorialsSeen
+import com.dinsplayer.app.features.onboarding.markTutorialSeen
+import com.dinsplayer.app.features.onboarding.shouldShowPlayerTutorial
 import com.dinsplayer.app.data.models.PlayerState
 import com.dinsplayer.app.data.models.StreamSource
 import com.dinsplayer.app.ui.theme.AccentBlue
 import com.dinsplayer.app.ui.theme.BgDialog
 import com.dinsplayer.app.ui.theme.ElectricBlue
+import com.dinsplayer.app.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -150,6 +158,7 @@ fun PlayerScreen(
     val streamSources by Media3Manager.streamSources.collectAsState()
     val currentSourceIndex by Media3Manager.currentSourceIndex.collectAsState()
     val fallbackStatus by Media3Manager.fallbackStatus.collectAsState()
+    val isPlaylistProtected by Media3Manager.isActivePlaylistProtected.collectAsState()
     
     val epgData by com.dinsplayer.app.core.epg.EpgManager.epgData.collectAsState()
     val normalizedIndex by com.dinsplayer.app.core.epg.EpgManager.normalizedIndex.collectAsState()
@@ -185,14 +194,7 @@ fun PlayerScreen(
                 ?: emptyList()
 
             val nowMillis = System.currentTimeMillis()
-            // Half-open interval: at an exact boundary, two programmes both matched the
-            // old inclusive range and the "now playing" card could show the wrong one.
-            val curr = programs.find { nowMillis >= it.startMillis && nowMillis < it.stopMillis }
-            val nxt = if (curr != null) {
-                val idx = programs.indexOf(curr)
-                if (idx in 0 until programs.lastIndex) programs[idx + 1] else null
-            } else null
-            Pair(curr, nxt)
+            com.dinsplayer.app.core.epg.EpgManager.findCurrentAndNext(programs, nowMillis)
         } else Pair(null, null)
     }
     val currentEpg = currentAndNextEpg.first
@@ -299,6 +301,8 @@ fun PlayerScreen(
 
     // Reset deteksi dan mode saat saluran atau URL media berganti
     var is360FromTracks by remember(activeChannelId, currentUrl) { mutableStateOf(false) }
+    var videoWidth by remember(activeChannelId, currentUrl) { mutableIntStateOf(16) }
+    var videoHeight by remember(activeChannelId, currentUrl) { mutableIntStateOf(9) }
 
     LaunchedEffect(activeChannelId, currentUrl) {
         currentVrMode = VrMode.NORMAL
@@ -360,6 +364,12 @@ fun PlayerScreen(
         }
 
         player?.currentTracks?.let { checkTracks(it) }
+        player?.videoSize?.let { size ->
+            if (size.width > 0 && size.height > 0) {
+                videoWidth = size.width
+                videoHeight = size.height
+            }
+        }
         player?.currentCues?.let {
             playerViewRef?.subtitleView?.setCues(normalizeCues(it.cues))
         }
@@ -369,8 +379,12 @@ fun PlayerScreen(
                 checkTracks(tracks)
             }
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0 && videoSize.width >= 1920 && (videoSize.width == 2 * videoSize.height)) {
-                    is360FromTracks = true
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
+                    if (videoSize.width >= 1920 && (videoSize.width == 2 * videoSize.height)) {
+                        is360FromTracks = true
+                    }
                 }
             }
             override fun onCues(cueGroup: CueGroup) {
@@ -397,16 +411,63 @@ fun PlayerScreen(
     }
 
     val is360Detected = is360FromTracks || isHeuristic360
+    val renderSurface = resolveVrRenderSurface(currentVrMode, is360Detected)
+    var cinemaViewRef by remember { mutableStateOf<CinemaGLSurfaceView?>(null) }
+    var sphericalViewRef by remember { mutableStateOf<SphericalGLSurfaceView?>(null) }
 
-    // Saat kembali ke NORMAL, pastikan PlayerView mendapat player kembali
-    LaunchedEffect(currentVrMode) {
-        if (currentVrMode == VrMode.NORMAL) {
+    // Saat kembali ke NORMAL_2D, pastikan PlayerView mendapat player kembali
+    LaunchedEffect(renderSurface) {
+        Media3Manager.noteVideoSurfaceSwitch()
+        if (renderSurface == VrRenderSurface.NORMAL_2D) {
             playerViewRef?.player = Media3Manager.getPlayer()
         }
     }
 
+    DisposableEffect(cinemaViewRef, activity) {
+        val view = cinemaViewRef
+        val lifecycle = activity?.lifecycle
+        if (view != null && lifecycle != null) {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_RESUME -> view.onResume()
+                    androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> view.onPause()
+                    else -> Unit
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose {
+                lifecycle.removeObserver(observer)
+            }
+        } else {
+            onDispose {}
+        }
+    }
+
+    DisposableEffect(sphericalViewRef, activity) {
+        val view = sphericalViewRef
+        val lifecycle = activity?.lifecycle
+        if (view != null && lifecycle != null) {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_RESUME -> view.onResume()
+                    androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> view.onPause()
+                    else -> Unit
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose {
+                lifecycle.removeObserver(observer)
+            }
+        } else {
+            onDispose {}
+        }
+    }
+
     // Update clock every second
-    LaunchedEffect(Unit) {
+    // The clock is only drawn with the controls, so tick only while they are visible
+    // instead of recomposing every second under a playing video.
+    LaunchedEffect(showControls) {
+        if (!showControls) return@LaunchedEffect
         val days   = arrayOf("Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab")
         val months = arrayOf("Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des")
         while (coroutineContext.isActive) {
@@ -422,6 +483,28 @@ fun PlayerScreen(
     }
 
     val scope = rememberCoroutineScope()
+    val playerPrefsState by context.settingsDataStore.data.collectAsState(initial = null)
+    val seenTutorialTabs = playerPrefsState?.get(KEY_SEEN_TUTORIAL_TABS) ?: emptySet()
+    val showPlayerTutorial = shouldShowPlayerTutorial(
+        prefsLoaded = playerPrefsState != null,
+        initialSetupDone = playerPrefsState?.get(KEY_INITIAL_SETUP_DONE) ?: false,
+        seenKeys = seenTutorialTabs,
+        isPipMode = isPipMode,
+        hasBlockingOverlay = showChannelMenu || showSettings || showVrDialog || showServerDialog || isLocked,
+    )
+
+    LaunchedEffect(showPlayerTutorial) {
+        if (!showPlayerTutorial && !showChannelMenu && !showSettings && !showVrDialog && !showServerDialog) {
+            delay(100L)
+            try {
+                if (showControls) {
+                    playPauseFocusRequester.requestFocus()
+                } else {
+                    rootFocusRequester.requestFocus()
+                }
+            } catch (_: Exception) {}
+        }
+    }
 
     // Hide system bars (status + nav) in fullscreen/landscape; restore in portrait
     DisposableEffect(isLandscape) {
@@ -446,10 +529,10 @@ fun PlayerScreen(
     }
 
     // Auto-hide controls or unlock button after 3.5 seconds of no interaction
-    LaunchedEffect(showControls, showUnlock, lastInteractionTime) {
+    LaunchedEffect(showControls, showUnlock, lastInteractionTime, showPlayerTutorial) {
         if (showControls || showUnlock) {
             delay(3500L)
-            if (!showSettings && !showChannelMenu) {
+            if (!showSettings && !showChannelMenu && !showPlayerTutorial) {
                 showControls = false
                 showUnlock = false
             }
@@ -464,35 +547,19 @@ fun PlayerScreen(
         }
     }
 
-    // Poll ExoPlayer position every 500ms
+    // Poll ExoPlayer position only while controls need it; 360° metadata is tracked by trackListener.
     LaunchedEffect(Unit) {
         while (coroutineContext.isActive) {
             val player = Media3Manager.getPlayer()
             if (player != null) {
-                currentPosition = player.currentPosition.coerceAtLeast(0L)
-                duration        = player.duration.coerceAtLeast(0L)
-                // Live detection via ExoPlayer's own signal (matches zentaratv_lite)
-                isLive          = player.isCurrentMediaItemLive
-                if (!is360FromTracks) {
-                    for (group in player.currentTracks.groups) {
-                        if (group.type == androidx.media3.common.C.TRACK_TYPE_VIDEO) {
-                            for (i in 0 until group.length) {
-                                val f = group.getTrackFormat(i)
-                                if (isFormat360(f)) {
-                                    is360FromTracks = true
-                                    break
-                                }
-                            }
-                        }
-                        if (is360FromTracks) break
-                    }
-                    val videoSize = player.videoSize
-                    if (videoSize.width > 0 && videoSize.height > 0 && videoSize.width >= 1920 && (videoSize.width == 2 * videoSize.height)) {
-                        is360FromTracks = true
-                    }
+                val live = player.isCurrentMediaItemLive
+                isLive = live
+                duration = player.duration.coerceAtLeast(0L)
+                if (showControls && !live) {
+                    currentPosition = player.currentPosition.coerceAtLeast(0L)
                 }
             }
-            delay(500L)
+            delay(if (showControls || showSettings || showChannelMenu) 500L else 1500L)
         }
     }
 
@@ -689,82 +756,143 @@ fun PlayerScreen(
             label = "videoHeight"
         )
         
-        if (currentVrMode == VrMode.NORMAL) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        player = Media3Manager.getPlayer()
-                        useController = false
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        subtitleView?.apply {
-                            setUserDefaultStyle()
-                            setUserDefaultTextSize()
-                            setStyle(
-                                CaptionStyleCompat(
-                                    android.graphics.Color.WHITE,
-                                    android.graphics.Color.TRANSPARENT,
-                                    android.graphics.Color.TRANSPARENT,
-                                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                    android.graphics.Color.BLACK,
-                                    Typeface.DEFAULT_BOLD
+        when (renderSurface) {
+            VrRenderSurface.NORMAL_2D -> {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = Media3Manager.getPlayer()
+                            useController = false
+                            isFocusable = false
+                            isFocusableInTouchMode = false
+                            descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            subtitleView?.apply {
+                                setUserDefaultStyle()
+                                setUserDefaultTextSize()
+                                setStyle(
+                                    CaptionStyleCompat(
+                                        android.graphics.Color.WHITE,
+                                        android.graphics.Color.TRANSPARENT,
+                                        android.graphics.Color.TRANSPARENT,
+                                        CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                        android.graphics.Color.BLACK,
+                                        Typeface.DEFAULT_BOLD
+                                    )
                                 )
-                            )
+                            }
+                            playerViewRef = this
                         }
-                        playerViewRef = this
-                    }
-                },
-                update = { pv ->
-                    pv.resizeMode = aspectRatioCycle[aspectRatioIndex]
-                    if (pv.player == null) {
-                        pv.player = Media3Manager.getPlayer()
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .fillMaxWidth()
-                    .fillMaxHeight(videoHeightFraction)
-            )
-        } else {
-            AndroidView(
-                factory = { ctx ->
-                    SphericalGLSurfaceView(ctx).apply {
-                        // Copot player dari PlayerView agar tidak rebutan surface
-                        playerViewRef?.player = null
-                        // VideoSurfaceListener: begitu GL surface siap, pasang ke player
-                        addVideoSurfaceListener(object : SphericalGLSurfaceView.VideoSurfaceListener {
-                            override fun onVideoSurfaceCreated(surface: android.view.Surface) {
-                                val p = Media3Manager.getPlayer() ?: return
-                                p.setVideoSurface(surface)
-                                // Pasang listener frame setelah surface terpasang
-                                p.setVideoFrameMetadataListener(videoFrameMetadataListener)
-                                p.setCameraMotionListener(cameraMotionListener)
+                    },
+                    update = { pv ->
+                        pv.resizeMode = aspectRatioCycle[aspectRatioIndex]
+                        if (pv.player == null) {
+                            pv.player = Media3Manager.getPlayer()
+                        }
+                    },
+                    onRelease = { pv ->
+                        if (playerViewRef === pv) playerViewRef = null
+                        pv.player = null
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .fillMaxHeight(videoHeightFraction)
+                )
+            }
+            VrRenderSurface.SPHERICAL_360 -> {
+                AndroidView(
+                    factory = { ctx ->
+                        SphericalGLSurfaceView(ctx).apply {
+                            // Copot player dari PlayerView agar tidak rebutan surface
+                            playerViewRef?.player = null
+                            // VideoSurfaceListener: begitu GL surface siap, pasang ke player
+                            addVideoSurfaceListener(object : SphericalGLSurfaceView.VideoSurfaceListener {
+                                override fun onVideoSurfaceCreated(surface: android.view.Surface) {
+                                    val p = Media3Manager.getPlayer() ?: return
+                                    if (!surface.isValid) return
+                                    Media3Manager.noteVideoSurfaceSwitch()
+                                    p.setVideoSurface(surface)
+                                    // Pasang listener frame setelah surface terpasang
+                                    p.setVideoFrameMetadataListener(videoFrameMetadataListener)
+                                    p.setCameraMotionListener(cameraMotionListener)
+                                }
+                                override fun onVideoSurfaceDestroyed(surface: android.view.Surface) {
+                                    val p = Media3Manager.getPlayer() ?: return
+                                    p.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+                                    p.clearCameraMotionListener(cameraMotionListener)
+                                    // Only detach our own surface. A no-arg clear here wiped the
+                                    // surface that the next renderer had already attached.
+                                    p.clearVideoSurface(surface)
+                                }
+                            })
+                            applyVrMode(currentVrMode)
+                            sphericalViewRef = this
+                        }
+                    },
+                    update = { vrView ->
+                        vrView.applyVrMode(currentVrMode)
+                    },
+                    onRelease = { vrView ->
+                        if (sphericalViewRef === vrView) sphericalViewRef = null
+                        vrView.onPause()
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .fillMaxHeight(videoHeightFraction)
+                )
+            }
+            VrRenderSurface.CINEMA_THEATER -> {
+                AndroidView(
+                    factory = { ctx ->
+                        CinemaGLSurfaceView(ctx).apply {
+                            playerViewRef?.player = null
+                            setVideoSurfaceCallback(
+                                onCreated = { surface ->
+                                    if (surface.isValid) {
+                                        Media3Manager.noteVideoSurfaceSwitch()
+                                        Media3Manager.getPlayer()?.setVideoSurface(surface)
+                                    }
+                                },
+                                onDestroyed = { surface ->
+                                    Media3Manager.getPlayer()?.clearVideoSurface(surface)
+                                },
+                            )
+                            setOnSingleTapListener {
+                                lastInteractionTime = System.currentTimeMillis()
+                                if (showChannelMenu) {
+                                    showChannelMenu = false
+                                } else if (!isPipMode) {
+                                    if (isLocked) {
+                                        showUnlock = !showUnlock
+                                    } else {
+                                        showControls = !showControls
+                                        if (showControls) showSettings = false
+                                    }
+                                }
                             }
-                            override fun onVideoSurfaceDestroyed(surface: android.view.Surface) {
-                                val p = Media3Manager.getPlayer() ?: return
-                                p.clearVideoFrameMetadataListener(videoFrameMetadataListener)
-                                p.clearCameraMotionListener(cameraMotionListener)
-                                p.clearVideoSurface()
-                            }
-                        })
-                        applyVrMode(currentVrMode)
-                    }
-                },
-                update = { vrView ->
-                    vrView.applyVrMode(currentVrMode)
-                },
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .fillMaxWidth()
-                    .fillMaxHeight(videoHeightFraction)
-            )
+                            applyCinemaMode(currentVrMode)
+                            updateVideoAspectRatio(videoWidth, videoHeight)
+                            cinemaViewRef = this
+                        }
+                    },
+                    update = { cinemaView ->
+                        cinemaViewRef = cinemaView
+                        cinemaView.applyCinemaMode(currentVrMode)
+                        cinemaView.updateVideoAspectRatio(videoWidth, videoHeight)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .fillMaxHeight(videoHeightFraction)
+                )
+            }
         }
 
 
 
-        // VR Mode Split-Screen Center Divider & Reticle Crosshairs
+        // VR Mode Split-Screen Center Divider (plus crosshair reticles in 360° sphere mode only)
         if (currentVrMode == VrMode.VR_SPLIT) {
             Box(
                 modifier = Modifier
@@ -773,23 +901,25 @@ fun PlayerScreen(
                     .fillMaxHeight(videoHeightFraction)
                     .background(Color.Black)
             )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .fillMaxWidth(0.5f)
-                    .fillMaxHeight(videoHeightFraction),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("+", color = Color.White.copy(alpha = 0.3f), fontSize = 24.sp, fontWeight = FontWeight.Light)
-            }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxWidth(0.5f)
-                    .fillMaxHeight(videoHeightFraction),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("+", color = Color.White.copy(alpha = 0.3f), fontSize = 24.sp, fontWeight = FontWeight.Light)
+            if (renderSurface == VrRenderSurface.SPHERICAL_360) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxWidth(0.5f)
+                        .fillMaxHeight(videoHeightFraction),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+", color = Color.White.copy(alpha = 0.3f), fontSize = 24.sp, fontWeight = FontWeight.Light)
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxWidth(0.5f)
+                        .fillMaxHeight(videoHeightFraction),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+", color = Color.White.copy(alpha = 0.3f), fontSize = 24.sp, fontWeight = FontWeight.Light)
+                }
             }
         }
 
@@ -1140,20 +1270,28 @@ fun PlayerScreen(
                     // VOD progress bar (portrait and landscape)
                     if (!isLive && duration > 0) {
                         val progress = (currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                        var scrubFraction by remember { mutableStateOf<Float?>(null) }
+                        val shownFraction = scrubFraction ?: progress
+                        val shownPositionMs = (shownFraction * duration).toLong()
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = formatTime(currentPosition),
+                                text = formatTime(shownPositionMs),
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 modifier = Modifier.width(42.dp)
                             )
                             @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
                             Slider(
-                                value = progress,
-                                onValueChange = { frac -> Media3Manager.getPlayer()?.seekTo((frac * duration).toLong()) },
+                                value = shownFraction,
+                                onValueChange = { frac -> scrubFraction = frac },
+                                onValueChangeFinished = {
+                                    val targetFrac = scrubFraction ?: return@Slider
+                                    Media3Manager.getPlayer()?.seekTo((targetFrac * duration).toLong())
+                                    scrubFraction = null
+                                },
                                 modifier = Modifier
                                     .weight(1f)
                                     .padding(horizontal = 12.dp)
@@ -1345,8 +1483,29 @@ fun PlayerScreen(
                                     ) {
                                         Icon(
                                             Icons.Filled.Vrpano,
-                                            contentDescription = "Mode 360 / VR",
+                                            contentDescription = "Mode 360 / Bioskop",
                                             tint = if (currentVrMode != VrMode.NORMAL) AccentBlue else Color.White,
+                                            modifier = Modifier.size(lsIconSize)
+                                        )
+                                    }
+                                }
+
+                                if (renderSurface == VrRenderSurface.CINEMA_THEATER) {
+                                    IconButton(
+                                        onClick = {
+                                            cinemaViewRef?.recenterView()
+                                            lastInteractionTime = System.currentTimeMillis()
+                                        },
+                                        modifier = Modifier
+                                            .size(lsCtrlSize)
+                                            .clip(CircleShape)
+                                            .background(ctrlBg)
+                                            .tvFocusRing(CircleShape)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.CenterFocusStrong,
+                                            contentDescription = "Pusatkan Layar",
+                                            tint = Color.White,
                                             modifier = Modifier.size(lsIconSize)
                                         )
                                     }
@@ -1474,7 +1633,21 @@ fun PlayerScreen(
                                         .background(if (currentVrMode != VrMode.NORMAL) AccentBlue.copy(alpha = 0.35f) else ctrlBg)
                                         .tvFocusRing(CircleShape)
                                 ) {
-                                    Icon(Icons.Filled.Vrpano, "Mode 360 / VR", tint = if (currentVrMode != VrMode.NORMAL) AccentBlue else Color.White, modifier = Modifier.size(iconSize))
+                                    Icon(Icons.Filled.Vrpano, "Mode 360 / Bioskop", tint = if (currentVrMode != VrMode.NORMAL) AccentBlue else Color.White, modifier = Modifier.size(iconSize))
+                                }
+                            }
+                            if (renderSurface == VrRenderSurface.CINEMA_THEATER) {
+                                Spacer(Modifier.width(14.dp))
+                                IconButton(
+                                    onClick = {
+                                        cinemaViewRef?.recenterView()
+                                        lastInteractionTime = System.currentTimeMillis()
+                                    },
+                                    modifier = Modifier.size(ctrlSize).clip(CircleShape)
+                                        .background(ctrlBg)
+                                        .tvFocusRing(CircleShape)
+                                ) {
+                                    Icon(Icons.Filled.CenterFocusStrong, "Pusatkan Layar", tint = Color.White, modifier = Modifier.size(iconSize))
                                 }
                             }
                             Spacer(Modifier.width(14.dp))
@@ -1655,6 +1828,10 @@ fun PlayerScreen(
                     }
                 }
 
+                LaunchedEffect(activeTab) {
+                    qScrollState.scrollTo(0)
+                }
+
                 Dialog(
                     onDismissRequest = { showSettings = false; activeTab = 0 },
                     properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1668,7 +1845,8 @@ fun PlayerScreen(
                                     showSettings = false
                                     activeTab = 0
                                 }
-                            },
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
@@ -1677,11 +1855,11 @@ fun PlayerScreen(
                                 .fillMaxWidth(0.85f)
                                 .background(BgDialog, RoundedCornerShape(20.dp))
                                 .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(20.dp))
-                                .padding(24.dp)
-                                .verticalScroll(qScrollState)
                                 .pointerInput(Unit) {
                                     detectTapGestures { /* consume taps inside dialog panel */ }
                                 }
+                                .padding(24.dp)
+                                .verticalScroll(qScrollState)
                         ) {
                             val videoTracks = exoPlayer.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
                             val audioTracks = exoPlayer.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO }
@@ -1727,7 +1905,7 @@ fun PlayerScreen(
                                 IconButton(
                                     onClick = { showSettings = false; activeTab = 0 },
                                     modifier = Modifier
-                                        .size(32.dp)
+                                        .size(44.dp)
                                         .focusRequester(closeSettingsFocusRequester)
                                         .onPreviewKeyEvent { event ->
                                             if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
@@ -1961,7 +2139,7 @@ fun PlayerScreen(
                                             Spacer(Modifier.width(8.dp))
                                             Text(
                                                 if (is360Detected) "Format 360° terdeteksi otomatis dari stream video."
-                                                else "Metadata 360° tidak terdeteksi otomatis. Anda tetap dapat mengaktifkan mode VR di bawah ini.",
+                                                else "Video 2D standar terdeteksi. Mode VR akan menampilkannya di layar lebar melengkung dalam ruang gelap seperti bioskop.",
                                                 color = Color.White.copy(alpha = 0.85f),
                                                 fontSize = 12.sp,
                                                 lineHeight = 16.sp
@@ -1970,14 +2148,14 @@ fun PlayerScreen(
                                     }
 
                                     val vrModes = listOf(
-                                        Pair(VrMode.NORMAL, "2D Standar (Nonaktif)"),
-                                        Pair(VrMode.TOUCH, "Mode Sentuh (Geser Layar 360°)"),
-                                        Pair(VrMode.MOTION, "Mode Sensor (Gyroscope Ponsel)"),
-                                        Pair(VrMode.VR_SPLIT, "Mode VR Box (Layar Terbelah Kiri / Kanan)")
+                                        VrMode.NORMAL,
+                                        VrMode.TOUCH,
+                                        VrMode.MOTION,
+                                        VrMode.VR_SPLIT,
                                     )
-                                    vrModes.forEachIndexed { idx, (mode, label) ->
+                                    vrModes.forEachIndexed { idx, mode ->
                                         val isSelected = currentVrMode == mode
-                                        TrackOptionRow(label, isSelected, isFirst = idx == 0) {
+                                        TrackOptionRow(mode.displayTitle(is360Detected), isSelected, isFirst = idx == 0) {
                                             if (mode == VrMode.VR_SPLIT) {
                                                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                                             }
@@ -2013,11 +2191,36 @@ fun PlayerScreen(
             ServerSelectorDialog(
                 sources = streamSources,
                 currentIndex = currentSourceIndex,
+                hideUrls = isPlaylistProtected,
                 onSelectServer = { index ->
                     Media3Manager.switchSource(index)
                     showServerDialog = false
                 },
                 onDismiss = { showServerDialog = false },
+            )
+        }
+
+        // First-visit player controls tutorial
+        if (showPlayerTutorial) {
+            ScreenTutorialDialog(
+                target = TutorialTarget.PLAYER,
+                onGotIt = {
+                    scope.launch {
+                        context.settingsDataStore.edit {
+                            it[KEY_SEEN_TUTORIAL_TABS] = markTutorialSeen(
+                                it[KEY_SEEN_TUTORIAL_TABS] ?: emptySet(),
+                                TutorialTarget.PLAYER,
+                            )
+                        }
+                    }
+                },
+                onSkipAll = {
+                    scope.launch {
+                        context.settingsDataStore.edit {
+                            it[KEY_SEEN_TUTORIAL_TABS] = markAllTutorialsSeen()
+                        }
+                    }
+                },
             )
         }
     } // end outer Box
@@ -2062,6 +2265,7 @@ private fun ServerSelectorPillButton(
 private fun ServerSelectorDialog(
     sources: List<StreamSource>,
     currentIndex: Int,
+    hideUrls: Boolean = false,
     onSelectServer: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2083,17 +2287,19 @@ private fun ServerSelectorDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.72f))
-                .pointerInput(Unit) { detectTapGestures { onDismiss() } },
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center,
         ) {
             Column(
                 modifier = Modifier
                     .widthIn(min = 300.dp, max = 460.dp)
                     .fillMaxWidth(0.88f)
-                    .background(BgDialog, RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(BgDialog)
                     .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
-                    .padding(18.dp)
-                    .pointerInput(Unit) { detectTapGestures { /* consume inside panel */ } },
+                    .pointerInput(Unit) { detectTapGestures { /* consume inside panel */ } }
+                    .padding(18.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -2118,7 +2324,7 @@ private fun ServerSelectorDialog(
                     IconButton(
                         onClick = onDismiss,
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(44.dp)
                             .tvFocusRing(CircleShape),
                     ) {
                         Icon(
@@ -2132,7 +2338,7 @@ private fun ServerSelectorDialog(
 
                 Column(
                     modifier = Modifier
-                        .heightIn(max = 320.dp)
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -2169,7 +2375,7 @@ private fun ServerSelectorDialog(
                                     fontWeight = if (isSelected || isRowFocused) FontWeight.Bold else FontWeight.Medium,
                                 )
                                 Text(
-                                    text = source.url,
+                                    text = if (hideUrls) "Stream VVIP dilindungi" else source.url,
                                     color = Color.White.copy(alpha = 0.5f),
                                     fontSize = 11.sp,
                                     maxLines = 1,
@@ -2210,211 +2416,274 @@ fun VrModeDialog(
         }
     }
 
+    val modes = remember {
+        listOf(
+            VrMode.NORMAL to Icons.Filled.Tv,
+            VrMode.TOUCH to Icons.Filled.TouchApp,
+            VrMode.MOTION to Icons.Filled.ScreenRotation,
+            VrMode.VR_SPLIT to Icons.Filled.ViewInAr,
+        )
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.72f))
                 .pointerInput(Unit) {
                     detectTapGestures { onDismiss() }
-                },
+                }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center
         ) {
+            val useTwoColumns = maxWidth >= 520.dp
+            val maxDialogHeight = (maxHeight - 4.dp).coerceAtLeast(220.dp)
+
             Column(
                 modifier = Modifier
-                    .widthIn(min = 320.dp, max = 500.dp)
-                    .fillMaxWidth(0.9f)
-                    .background(BgDialog, RoundedCornerShape(20.dp))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(20.dp))
-                    .padding(20.dp)
+                    .widthIn(min = 300.dp, max = if (useTwoColumns) 640.dp else 460.dp)
+                    .fillMaxWidth(if (useTwoColumns) 0.92f else 0.94f)
+                    .heightIn(max = maxDialogHeight)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(BgDialog)
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
                     .pointerInput(Unit) {
                         detectTapGestures { /* consume taps inside dialog panel */ }
                     }
+                    .padding(horizontal = 18.dp, vertical = 14.dp)
             ) {
-                // Header
+                // Pinned header row
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(36.dp)
                             .background(AccentBlue.copy(alpha = 0.18f), RoundedCornerShape(10.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Filled.Vrpano,
                             contentDescription = null,
-                            tint = AccentBlue,
-                            modifier = Modifier.size(22.dp)
+                            tint = ElectricBlue,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Text(
-                                "Mode Tampilan & 360°",
+                                text = "Mode Tampilan & 360°",
                                 color = Color.White,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (is360Detected) {
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(AccentBlue.copy(alpha = 0.2f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        "360° AKTIF",
-                                        color = AccentBlue,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ElectricBlue.copy(alpha = 0.16f))
+                                    .border(1.dp, ElectricBlue.copy(alpha = 0.32f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (is360Detected) "360° AKTIF" else "MODE BIOSKOP",
+                                    color = ElectricBlue,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
                             }
                         }
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            if (is360Detected) "Format 360° terdeteksi dari stream" else "Pilih sudut pandang video player",
-                            color = Color.White.copy(alpha = 0.6f),
-                            fontSize = 12.sp
+                            text = if (is360Detected) {
+                                "Format 360° terdeteksi dari stream"
+                            } else {
+                                "Video 2D tampil di layar lebar melengkung ruang gelap"
+                            },
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(Modifier.width(6.dp))
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(32.dp).tvFocusRing(CircleShape)
+                        modifier = Modifier
+                            .size(44.dp)
+                            .tvFocusRing(CircleShape)
                     ) {
                         Icon(
                             Icons.Filled.Close,
                             contentDescription = com.dinsplayer.app.core.i18n.S.close,
-                            tint = Color.White.copy(alpha = 0.7f),
+                            tint = Color.White.copy(alpha = 0.8f),
                             modifier = Modifier.size(18.dp)
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
-
-                val modes = listOf(
-                    Triple(VrMode.NORMAL, Icons.Filled.Tv, "2D"),
-                    Triple(VrMode.TOUCH, Icons.Filled.TouchApp, "SENTUH"),
-                    Triple(VrMode.MOTION, Icons.Filled.ScreenRotation, "SENSOR"),
-                    Triple(VrMode.VR_SPLIT, Icons.Filled.ViewInAr, "VR BOX")
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 10.dp),
+                    color = Color.White.copy(alpha = 0.08f)
                 )
 
-                modes.forEach { (mode, icon, badge) ->
-                    val isSelected = currentMode == mode
-                    var isRowFocused by remember { mutableStateOf(false) }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                            .then(if (isSelected) Modifier.focusRequester(activeModeFocusRequester) else Modifier)
-                            .onFocusChanged { isRowFocused = it.isFocused || it.hasFocus }
-                            .border(
-                                width = if (isRowFocused) 2.5.dp else 1.dp,
-                                color = if (isRowFocused) Color.White else if (isSelected) AccentBlue else Color.White.copy(alpha = 0.08f),
-                                shape = RoundedCornerShape(14.dp)
-                            )
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                when {
-                                    isRowFocused -> AccentBlue.copy(alpha = 0.35f)
-                                    isSelected   -> AccentBlue.copy(alpha = 0.18f)
-                                    else         -> Color.White.copy(alpha = 0.04f)
-                                }
-                            )
-                            .clickable {
-                                onSelectMode(mode)
-                                onDismiss()
-                            }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .background(
-                                    if (isSelected || isRowFocused) AccentBlue.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f),
-                                    RoundedCornerShape(10.dp)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                icon,
-                                contentDescription = null,
-                                tint = if (isRowFocused) Color.White else if (isSelected) AccentBlue else Color.White.copy(alpha = 0.8f),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        Spacer(Modifier.width(12.dp))
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    mode.title,
-                                    color = if (isSelected || isRowFocused) Color.White else Color.White.copy(alpha = 0.9f),
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isSelected || isRowFocused) FontWeight.Bold else FontWeight.SemiBold
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .background(
-                                            if (isSelected || isRowFocused) AccentBlue.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.1f),
-                                            RoundedCornerShape(6.dp)
-                                        )
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        badge,
-                                        color = if (isRowFocused) Color.White else if (isSelected) AccentBlue else Color.White.copy(alpha = 0.6f),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium
+                // Scrollable options body (2-column grid in landscape/TV, vertical list in portrait)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(if (useTwoColumns) 10.dp else 8.dp)
+                ) {
+                    if (useTwoColumns) {
+                        modes.chunked(2).forEach { rowModes ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(IntrinsicSize.Max),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                rowModes.forEach { (mode, icon) ->
+                                    val isSelected = currentMode == mode
+                                    VrModeOptionCard(
+                                        mode = mode,
+                                        icon = icon,
+                                        is360Detected = is360Detected,
+                                        isSelected = isSelected,
+                                        activeModeFocusRequester = activeModeFocusRequester,
+                                        onClick = {
+                                            onSelectMode(mode)
+                                            onDismiss()
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
                                     )
                                 }
                             }
-                            Spacer(Modifier.height(3.dp))
-                            Text(
-                                mode.description,
-                                color = if (isRowFocused) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.6f),
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp
+                        }
+                    } else {
+                        modes.forEach { (mode, icon) ->
+                            val isSelected = currentMode == mode
+                            VrModeOptionCard(
+                                mode = mode,
+                                icon = icon,
+                                is360Detected = is360Detected,
+                                isSelected = isSelected,
+                                activeModeFocusRequester = activeModeFocusRequester,
+                                onClick = {
+                                    onSelectMode(mode)
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        Icon(
-                            imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
-                            contentDescription = null,
-                            tint = if (isRowFocused) Color.White else if (isSelected) AccentBlue else Color.White.copy(alpha = 0.3f),
-                            modifier = Modifier.size(20.dp)
-                        )
                     }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Button(
-                    onClick = onDismiss,
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .tvFocusRing(RoundedCornerShape(12.dp))
-                ) {
-                    Text(com.dinsplayer.app.core.i18n.S.close, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VrModeOptionCard(
+    mode: VrMode,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    is360Detected: Boolean,
+    isSelected: Boolean,
+    activeModeFocusRequester: FocusRequester,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var isRowFocused by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .then(if (isSelected) Modifier.focusRequester(activeModeFocusRequester) else Modifier)
+            .onFocusChanged { isRowFocused = it.isFocused || it.hasFocus }
+            .border(
+                width = if (isRowFocused) 2.5.dp else if (isSelected) 1.5.dp else 1.dp,
+                color = if (isRowFocused) {
+                    Color.White
+                } else if (isSelected) {
+                    AccentBlue
+                } else {
+                    Color.White.copy(alpha = 0.10f)
+                },
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                when {
+                    isRowFocused -> AccentBlue.copy(alpha = 0.32f)
+                    isSelected -> AccentBlue.copy(alpha = 0.16f)
+                    else -> Color.White.copy(alpha = 0.04f)
+                }
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .background(
+                    if (isSelected || isRowFocused) AccentBlue.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
+                    RoundedCornerShape(9.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (isRowFocused) Color.White else if (isSelected) ElectricBlue else Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(19.dp)
+            )
+        }
+
+        Spacer(Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = mode.displayTitle(is360Detected),
+                color = Color.White,
+                fontSize = 13.5.sp,
+                fontWeight = if (isSelected || isRowFocused) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = mode.displayDescription(is360Detected),
+                color = if (isRowFocused) Color.White.copy(alpha = 0.9f) else TextSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        Icon(
+            imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+            contentDescription = null,
+            tint = if (isRowFocused) Color.White else if (isSelected) ElectricBlue else Color.White.copy(alpha = 0.45f),
+            modifier = Modifier.size(20.dp)
+        )
     }
 }
 private fun formatTime(ms: Long): String {

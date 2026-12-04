@@ -43,6 +43,8 @@ class ClearKeyDrmSessionManager(
 ) : DrmSessionManager by delegate {
 
     private val keyIds: List<ByteArray> = parseKeyIds(clearKeyJson)
+    private val videoInjectedSchemeData: List<DrmInitData.SchemeData> = buildInjectedSchemeData(MimeTypes.VIDEO_MP4)
+    private val audioInjectedSchemeData: List<DrmInitData.SchemeData> = buildInjectedSchemeData(MimeTypes.AUDIO_MP4)
 
     override fun acquireSession(
         eventDispatcher: DrmSessionEventListener.EventDispatcher?,
@@ -100,29 +102,33 @@ class ClearKeyDrmSessionManager(
         return false
     }
 
-    private fun Format.withInjectedSchemeData(original: DrmInitData?): Format {
-        val mimeType = if (MimeTypes.isVideo(sampleMimeType)) MimeTypes.VIDEO_MP4 else MimeTypes.AUDIO_MP4
-        val originalCount = original?.schemeDataCount ?: 0
-        val merged = ArrayList<DrmInitData.SchemeData>(originalCount + keyIds.size * 2 + 2)
-        if (original != null) {
-            for (i in 0 until original.schemeDataCount) merged.add(original.get(i))
-        }
-
+    private fun buildInjectedSchemeData(mimeType: String): List<DrmInitData.SchemeData> {
+        val list = ArrayList<DrmInitData.SchemeData>(keyIds.size * 2 + 2)
         val keyUuids = keyIds.mapNotNull { it.toUuidOrNull() }.toTypedArray()
         if (keyUuids.isNotEmpty()) {
             val commonAtom = PsshAtomUtil.buildPsshAtom(C.COMMON_PSSH_UUID, keyUuids, null)
-            merged.add(DrmInitData.SchemeData(C.COMMON_PSSH_UUID, mimeType, commonAtom))
+            list.add(DrmInitData.SchemeData(C.COMMON_PSSH_UUID, mimeType, commonAtom))
             val clearKeyAtom = PsshAtomUtil.buildPsshAtom(C.CLEARKEY_UUID, keyUuids, null)
-            merged.add(DrmInitData.SchemeData(C.CLEARKEY_UUID, mimeType, clearKeyAtom))
+            list.add(DrmInitData.SchemeData(C.CLEARKEY_UUID, mimeType, clearKeyAtom))
         }
-
         for (kid in keyIds) {
             val kidUuid = kid.toUuidOrNull() ?: continue
             val atom = PsshAtomUtil.buildPsshAtom(C.COMMON_PSSH_UUID, arrayOf(kidUuid), null)
-            merged.add(DrmInitData.SchemeData(C.COMMON_PSSH_UUID, mimeType, atom))
+            list.add(DrmInitData.SchemeData(C.COMMON_PSSH_UUID, mimeType, atom))
             val ckAtom = PsshAtomUtil.buildPsshAtom(C.CLEARKEY_UUID, arrayOf(kidUuid), null)
-            merged.add(DrmInitData.SchemeData(C.CLEARKEY_UUID, mimeType, ckAtom))
+            list.add(DrmInitData.SchemeData(C.CLEARKEY_UUID, mimeType, ckAtom))
         }
+        return list
+    }
+
+    private fun Format.withInjectedSchemeData(original: DrmInitData?): Format {
+        val extra = if (MimeTypes.isVideo(sampleMimeType)) videoInjectedSchemeData else audioInjectedSchemeData
+        val originalCount = original?.schemeDataCount ?: 0
+        val merged = ArrayList<DrmInitData.SchemeData>(originalCount + extra.size)
+        if (original != null) {
+            for (i in 0 until original.schemeDataCount) merged.add(original.get(i))
+        }
+        merged.addAll(extra)
         val schemeType = original?.schemeType ?: C.CENC_TYPE_cenc
         return buildUpon().setDrmInitData(DrmInitData(schemeType, merged)).build()
     }
@@ -136,17 +142,24 @@ class ClearKeyDrmSessionManager(
     }
 
     private companion object {
-        /** Pulls every `"kid":"<base64url>"` out of the ClearKey JSON produced by M3uParser. */
+        private val KID_JSON_REGEX = Regex("\"kid\"\\s*:\\s*\"([A-Za-z0-9_+/=-]+)\"")
+
+        /** Pulls every `"kid":"..."` (URL-safe or standard/padded Base64) out of ClearKey JSON. */
         fun parseKeyIds(clearKeyJson: String): List<ByteArray> {
             val result = ArrayList<ByteArray>()
-            for (match in Regex("\"kid\"\\s*:\\s*\"([A-Za-z0-9_-]+)\"").findAll(clearKeyJson)) {
+            for (match in KID_JSON_REGEX.findAll(clearKeyJson)) {
+                val token = match.groupValues[1]
                 val raw = try {
-                    android.util.Base64.decode(
-                        match.groupValues[1],
-                        android.util.Base64.URL_SAFE or
-                            android.util.Base64.NO_PADDING or
-                            android.util.Base64.NO_WRAP
-                    )
+                    if (token.contains('+') || token.contains('/')) {
+                        android.util.Base64.decode(token, android.util.Base64.DEFAULT)
+                    } else {
+                        android.util.Base64.decode(
+                            token.trimEnd('='),
+                            android.util.Base64.URL_SAFE or
+                                android.util.Base64.NO_PADDING or
+                                android.util.Base64.NO_WRAP
+                        )
+                    }
                 } catch (e: IllegalArgumentException) {
                     null
                 }

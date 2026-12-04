@@ -127,7 +127,8 @@ internal object ThemeColorMath {
         val hsl = rgbToHsl(seedArgb)
         val hue = hsl[0]
         val rawSat = hsl[1]
-        val accentSat = if (rawSat < 0.08f) 0.12f else rawSat.coerceIn(0.45f, 0.92f)
+        val isAchromatic = rawSat < 0.08f
+        val accentSat = if (isAchromatic) 0f else rawSat.coerceIn(0.45f, 0.92f)
 
         // Hue kuning/hijau muda punya luminansi lebih tinggi, jadi lightness aksen diturunkan sedikit
         val isHighLumHue = hue in 42f..185f
@@ -136,7 +137,8 @@ internal object ThemeColorMath {
 
         val accentArgb = hslToArgb(hue, accentSat, accentLight)
         val accentDimArgb = hslToArgb(hue, accentSat, (accentLight - 0.13f).coerceAtLeast(0.26f))
-        val accentBrightArgb = hslToArgb(hue, accentSat.coerceAtLeast(0.55f), accentBrightLight)
+        val accentBrightSat = if (isAchromatic) 0f else accentSat.coerceAtLeast(0.55f)
+        val accentBrightArgb = hslToArgb(hue, accentBrightSat, accentBrightLight)
         val accentHighlightArgb = hslToArgb(hue, (accentSat * 0.85f), 0.76f)
 
         // Latar gelap bernuansa halus mengikuti hue tema agar harmonis namun tidak terlalu pekat
@@ -169,7 +171,7 @@ internal object ThemeColorMath {
 
     fun parseHexColor(input: String): Int? {
         val clean = input.trim().removePrefix("#").uppercase()
-        if (clean.length != 6) return null
+        if (clean.length != 6 || !clean.all { it in '0'..'9' || it in 'A'..'F' }) return null
         val rgb = clean.toIntOrNull(16) ?: return null
         return (0xFF shl 24) or rgb
     }

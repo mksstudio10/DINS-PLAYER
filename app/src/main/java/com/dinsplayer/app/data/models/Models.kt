@@ -58,9 +58,8 @@ data class Channel(
     val manifestType: String = "", // dash | hls | "" (auto-detect)
     val streamSources: List<StreamSource> = emptyList(),
 ) {
-    fun resolvedSources(): List<StreamSource> =
-        if (streamSources.isNotEmpty()) streamSources
-        else listOf(
+    private val singleFallbackSources: List<StreamSource> by lazy(LazyThreadSafetyMode.NONE) {
+        listOf(
             StreamSource(
                 url = url,
                 serverName = "Server 1",
@@ -73,6 +72,10 @@ data class Channel(
                 manifestType = manifestType,
             )
         )
+    }
+
+    fun resolvedSources(): List<StreamSource> =
+        if (streamSources.isNotEmpty()) streamSources else singleFallbackSources
 }
 
 // ── VOD / Local video ─────────────────────────────────────────────────────

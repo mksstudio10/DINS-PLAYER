@@ -18,6 +18,8 @@ import com.dinsplayer.app.ui.theme.DINSPLAYERTheme
 
 class MultiPlayerActivity : AppCompatActivity() {
 
+    private var pausedByStop = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -38,6 +40,11 @@ class MultiPlayerActivity : AppCompatActivity() {
             MultiStreamManager.initSession(applicationContext, initialChannels)
             intent.getIntExtra(EXTRA_AUTO_PICK_SLOT, -1)
         } else {
+            // After process death the activity is restored but the manager is empty, which left
+            // every tile without a player. Rebuild empty slots so the user can pick channels.
+            if (!MultiStreamManager.hasSession()) {
+                MultiStreamManager.initSession(applicationContext, emptyList())
+            }
             -1
         }
 
@@ -49,6 +56,23 @@ class MultiPlayerActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (pausedByStop) {
+            pausedByStop = false
+            MultiStreamManager.resumeAll()
+        }
+    }
+
+    override fun onStop() {
+        // Home or a screen-off must not leave four decoders and streams running unseen.
+        if (!isFinishing) {
+            pausedByStop = true
+            MultiStreamManager.pauseAll()
+        }
+        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

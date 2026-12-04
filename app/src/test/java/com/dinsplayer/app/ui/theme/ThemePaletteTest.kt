@@ -37,8 +37,29 @@ class ThemePaletteTest {
         assertEquals(0xFF10B981.toInt(), ThemeColorMath.parseHexColor("10b981"))
         assertEquals("#E53935", ThemeColorMath.formatHex(0xFFE53935.toInt()))
         assertNull(ThemeColorMath.parseHexColor("#123"))
+        assertNull(ThemeColorMath.parseHexColor("-12345"))
+        assertNull(ThemeColorMath.parseHexColor("+12345"))
         assertNull(ThemeColorMath.parseHexColor("ZZZZZZ"))
         assertNull(ThemeColorMath.parseHexColor(""))
+    }
+
+    @Test
+    fun achromaticSeedStaysNeutralGrayWithoutPinkAccent() {
+        val tokens = ThemeColorMath.deriveTokens(0xFF808080.toInt())
+        val accentHsl = ThemeColorMath.rgbToHsl(
+            (0xFF shl 24) or
+                ((tokens.accent.red * 255f).toInt() shl 16) or
+                ((tokens.accent.green * 255f).toInt() shl 8) or
+                (tokens.accent.blue * 255f).toInt()
+        )
+        val brightHsl = ThemeColorMath.rgbToHsl(
+            (0xFF shl 24) or
+                ((tokens.accentBright.red * 255f).toInt() shl 16) or
+                ((tokens.accentBright.green * 255f).toInt() shl 8) or
+                (tokens.accentBright.blue * 255f).toInt()
+        )
+        assertTrue("Expected near-zero accent saturation, got ${accentHsl[1]}", accentHsl[1] < 0.02f)
+        assertTrue("Expected near-zero accentBright saturation, got ${brightHsl[1]}", brightHsl[1] < 0.02f)
     }
 
     @Test

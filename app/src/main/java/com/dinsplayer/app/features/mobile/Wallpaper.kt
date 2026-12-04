@@ -26,6 +26,7 @@ import com.dinsplayer.app.data.KEY_WALLPAPER_SLOT
 import com.dinsplayer.app.data.settingsDataStore
 import com.dinsplayer.app.ui.theme.BgBase
 import com.dinsplayer.app.ui.theme.BgDeep
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -120,19 +121,19 @@ internal val VEIL_ALPHAS = listOf(0xB8, 0xA3, 0xCC)
 fun AppWallpaper(modifier: Modifier = Modifier) {
     val context = LocalContext.current
 
-    val mode by remember(context) {
-        context.settingsDataStore.data.map { WallpaperMode.fromKey(it[KEY_WALLPAPER_MODE]) }
-    }.collectAsState(initial = WallpaperMode.DEFAULT)
-
-    val customUri by remember(context) {
-        context.settingsDataStore.data.map { it[KEY_WALLPAPER_CUSTOM_URI] }
+    val wallpaperPrefs by remember(context) {
+        context.settingsDataStore.data
+            .map { prefs ->
+                Triple(
+                    WallpaperMode.fromKey(prefs[KEY_WALLPAPER_MODE]),
+                    prefs[KEY_WALLPAPER_CUSTOM_URI],
+                    prefs[KEY_WALLPAPER_CUSTOM_REV] ?: 0,
+                )
+            }
+            .distinctUntilChanged()
     }.collectAsState(initial = null)
 
-    val customRev by remember(context) {
-        context.settingsDataStore.data.map { it[KEY_WALLPAPER_CUSTOM_REV] ?: 0 }
-    }.collectAsState(initial = 0)
-
-    var slot by remember { mutableIntStateOf(0) }
+    var slot by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(Unit) {
         val prefs = context.settingsDataStore
         val saved = prefs.data.first()[KEY_WALLPAPER_SLOT] ?: 0
@@ -140,19 +141,28 @@ fun AppWallpaper(modifier: Modifier = Modifier) {
         prefs.edit { it[KEY_WALLPAPER_SLOT] = saved + 1 }
     }
 
+    val loadedPrefs = wallpaperPrefs
+    val loadedSlot = slot
+    val customUri = loadedPrefs?.second
+    val customRev = loadedPrefs?.third ?: 0
+
     // A stored URI can become unreadable: the user deleted the photo, cleared the provider's
     // data, or a provider refused persistence on pick. Track the failure rather than showing the
     // veil over nothing. Keyed on the revision counter as well, so re-picking the same photo
     // retries instead of sticking to the old failure for the life of the process.
     var customFailed by remember(customUri, customRev) { mutableStateOf(false) }
-    val bundled =
-        "file:///android_asset/wallpapers/${WALLPAPERS[slot % WALLPAPERS.size]}.webp"
 
-    val model: Any? = when (mode) {
-        WallpaperMode.DEFAULT -> bundled
-        WallpaperMode.CUSTOM ->
-            customUri?.takeIf { !customFailed }?.let(Uri::parse) ?: bundled
-        WallpaperMode.OFF -> null
+    val model: Any? = if (loadedPrefs == null || loadedSlot == null) {
+        // Hold off decoding any bundled asset on frame 1 until DataStore tells us the mode & slot.
+        null
+    } else {
+        val bundled = "file:///android_asset/wallpapers/${WALLPAPERS[loadedSlot % WALLPAPERS.size]}.webp"
+        when (loadedPrefs.first) {
+            WallpaperMode.DEFAULT -> bundled
+            WallpaperMode.CUSTOM ->
+                customUri?.takeIf { !customFailed }?.let(Uri::parse) ?: bundled
+            WallpaperMode.OFF -> null
+        }
     }
 
     Box(modifier.fillMaxSize()) {

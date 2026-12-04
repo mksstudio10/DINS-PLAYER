@@ -22,6 +22,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusEventModifierNode
+import androidx.compose.ui.focus.FocusState
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.inset
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -50,21 +60,80 @@ internal fun Modifier.tvFocusRing(
     color: Color = Color.White,
     width: Dp = 3.dp,
     scaleOnFocus: Float = 1.0f
-): Modifier = composed {
-    var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(
-        targetValue = if (focused && scaleOnFocus != 1.0f) scaleOnFocus else 1.0f,
-        label = "tvFocusScale"
-    )
-
-    this
-        .onFocusChanged { focused = it.isFocused || it.hasFocus }
-        .then(if (scaleOnFocus != 1.0f) Modifier.scale(scale) else Modifier)
-        .border(
-            width = if (focused) width else 0.dp,
-            color = if (focused) color else Color.Transparent,
-            shape = shape
+): Modifier = if (scaleOnFocus == 1.0f) {
+    this then TvFocusRingElement(shape, color, width)
+} else {
+    composed {
+        var focused by remember { mutableStateOf(false) }
+        val scale by animateFloatAsState(
+            targetValue = if (focused) scaleOnFocus else 1.0f,
+            label = "tvFocusScale"
         )
+        Modifier
+            .onFocusChanged { focused = it.isFocused || it.hasFocus }
+            .scale(scale)
+            .border(
+                width = if (focused) width else 0.dp,
+                color = if (focused) color else Color.Transparent,
+                shape = shape
+            )
+    }
+}
+
+private data class TvFocusRingElement(
+    val shape: Shape,
+    val color: Color,
+    val width: Dp,
+) : ModifierNodeElement<TvFocusRingNode>() {
+    override fun create() = TvFocusRingNode(shape, color, width)
+
+    override fun update(node: TvFocusRingNode) {
+        if (node.shape != shape || node.color != color || node.width != width) {
+            node.shape = shape
+            node.color = color
+            node.width = width
+            node.invalidateDraw()
+        }
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "tvFocusRing"
+        properties["shape"] = shape
+        properties["color"] = color
+        properties["width"] = width
+    }
+}
+
+private class TvFocusRingNode(
+    var shape: Shape,
+    var color: Color,
+    var width: Dp,
+) : Modifier.Node(), FocusEventModifierNode, DrawModifierNode {
+
+    private var focused = false
+
+    override fun onFocusEvent(focusState: FocusState) {
+        val next = focusState.isFocused || focusState.hasFocus
+        if (next != focused) {
+            focused = next
+            invalidateDraw()
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        drawContent()
+        if (!focused || width <= 0.dp) return
+        val strokePx = width.toPx()
+        val halfStroke = strokePx / 2f
+        inset(halfStroke, halfStroke) {
+            val outline = shape.createOutline(size, layoutDirection, this)
+            drawOutline(
+                outline = outline,
+                color = color,
+                style = Stroke(width = strokePx),
+            )
+        }
+    }
 }
 
 /**
@@ -77,7 +146,11 @@ internal fun Modifier.tvFocusRing(
  * Pair with `overflow = TextOverflow.Clip`. Ellipsis takes precedence over the marquee and
  * nothing will move.
  */
-internal fun Modifier.tvMarquee(): Modifier = basicMarquee()
+internal fun Modifier.tvMarquee(): Modifier = basicMarquee(
+    iterations = 2,
+    initialDelayMillis = 1800,
+    repeatDelayMillis = 2500,
+)
 
 /**
  * Menjaga input teks agar fokus D-pad saja tidak memunculkan soft-keyboard sebelum diklik / tekan OK.

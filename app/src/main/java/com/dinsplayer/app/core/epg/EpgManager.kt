@@ -7,11 +7,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
@@ -137,12 +141,15 @@ object EpgManager {
 
     private val NON_ALPHANUMERIC_REGEX = Regex("[^a-zA-Z0-9]")
     private val normCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val syncMutex = Mutex()
 
     fun normalizeKey(raw: String): String {
         if (raw.isEmpty()) return ""
-        return normCache.getOrPut(raw) {
-            raw.substringBeforeLast(".").replace(NON_ALPHANUMERIC_REGEX, "").lowercase()
-        }
+        normCache[raw]?.let { return it }
+        if (normCache.size >= 4096) normCache.clear()
+        val normalized = raw.substringBeforeLast(".").replace(NON_ALPHANUMERIC_REGEX, "").lowercase()
+        normCache[raw] = normalized
+        return normalized
     }
 
     private val client = FallbackDns.configure(
@@ -237,7 +244,7 @@ object EpgManager {
             (magic[0].toInt() and 0xFF) == 0x1F &&
             (magic[1].toInt() and 0xFF) == 0x8B
 
-        val stream = if (expectGzip && hasGzipMagic || hasGzipMagic) {
+        val baseStream = if (expectGzip && hasGzipMagic || hasGzipMagic) {
             java.util.zip.GZIPInputStream(buffered)
         } else {
             buffered
@@ -246,136 +253,205 @@ object EpgManager {
         val buffer = ByteArray(1024)
         val out = ByteArrayOutputStream()
         var total = 0
-        while (total < CHECK_SNIPPET_BYTES) {
-            val n = stream.read(buffer, 0, minOf(buffer.size, CHECK_SNIPPET_BYTES - total))
-            if (n <= 0) break
-            out.write(buffer, 0, n)
-            total += n
+        baseStream.use { stream ->
+            while (total < CHECK_SNIPPET_BYTES) {
+                val n = stream.read(buffer, 0, minOf(buffer.size, CHECK_SNIPPET_BYTES - total))
+                if (n <= 0) break
+                out.write(buffer, 0, n)
+                total += n
+            }
         }
         return out.toString(Charsets.UTF_8.name())
     }
 
     suspend fun syncEpgs(urls: Set<String>) {
-        if (urls.isEmpty()) return
-        _isLoading.value = true
+        if (urls.isEmpty()) {
+            _epgData.value = emptyMap()
+            _normalizedIndex.value = emptyMap()
+            _urlStatuses.value = emptyMap()
+            return
+        }
+        syncMutex.withLock {
+            _isLoading.value = true
+            _urlStatuses.update { existing -> existing.filterKeys { it in urls } }
 
-        try {
-            withContext(Dispatchers.IO) {
-                val combinedData = mutableMapOf<String, MutableList<EpgProgram>>()
+            try {
+                withContext(Dispatchers.IO) {
+                    val combinedData = mutableMapOf<String, MutableList<EpgProgram>>()
+                    val nowMs = System.currentTimeMillis()
+                    // Keep only near-term programmes ([-2h, +36h]); multi-day XMLTV dumps can hold 50k+ items.
+                    val windowStart = nowMs - 2L * 3_600_000L
+                    val windowEnd = nowMs + 36L * 3_600_000L
 
-                for (url in urls) {
-                    setUrlStatus(url, EpgUrlStatus.Checking)
-                    try {
-                        Log.i(TAG, "Downloading EPG from $url")
-                        val request = Request.Builder().url(url).build()
-                        client.newCall(request).execute().use { response ->
-                            if (!response.isSuccessful) {
-                                setUrlStatus(url, EpgUrlStatus.Error(EpgUrlValidator.mapHttpStatusError(response.code)))
-                                return@use
-                            }
-                            var programCount = 0
-                            response.body?.byteStream()?.use { rawStream ->
-                                val inputStream = if (
-                                    url.endsWith(".gz", ignoreCase = true) ||
-                                    "gzip".equals(response.header("Content-Encoding"), ignoreCase = true)
-                                ) {
-                                    java.util.zip.GZIPInputStream(rawStream)
-                                } else {
-                                    rawStream
+                    for (url in urls) {
+                        coroutineContext.ensureActive()
+                        setUrlStatus(url, EpgUrlStatus.Checking)
+                        try {
+                            Log.i(TAG, "Downloading EPG from $url")
+                            val request = Request.Builder().url(url).build()
+                            client.newCall(request).execute().use { response ->
+                                if (!response.isSuccessful) {
+                                    setUrlStatus(url, EpgUrlStatus.Error(EpgUrlValidator.mapHttpStatusError(response.code)))
+                                    return@use
                                 }
-                                val factory = XmlPullParserFactory.newInstance()
-                                factory.isNamespaceAware = true
-                                val parser = factory.newPullParser()
-                                parser.setInput(inputStream, null)
+                                var programCount = 0
+                                response.body?.byteStream()?.use { rawStream ->
+                                    val buffered = java.io.BufferedInputStream(rawStream, 16 * 1024)
+                                    buffered.mark(4)
+                                    val magic = ByteArray(2)
+                                    val readMagic = buffered.read(magic)
+                                    buffered.reset()
+                                    val hasGzipMagic = readMagic == 2 &&
+                                        (magic[0].toInt() and 0xFF) == 0x1F &&
+                                        (magic[1].toInt() and 0xFF) == 0x8B
+                                    val isGzip = hasGzipMagic ||
+                                        url.endsWith(".gz", ignoreCase = true) ||
+                                        "gzip".equals(response.header("Content-Encoding"), ignoreCase = true)
+                                    val stream = if (isGzip) java.util.zip.GZIPInputStream(buffered) else buffered
+                                    stream.use { inputStream ->
+                                        val factory = XmlPullParserFactory.newInstance()
+                                        factory.isNamespaceAware = true
+                                        val parser = factory.newPullParser()
+                                        parser.setInput(inputStream, null)
 
-                                var eventType = parser.eventType
-                                var currentChannel: String? = null
-                                var currentStart = 0L
-                                var currentStop = 0L
-                                var currentTitle = ""
-                                var currentDesc = ""
+                                        var eventType = parser.eventType
+                                        var currentChannel: String? = null
+                                        var currentStart = 0L
+                                        var currentStop = 0L
+                                        var currentTitle = ""
+                                        var eventCount = 0
 
-                                val dateFormat = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.ENGLISH)
-                                val altDateFormat = SimpleDateFormat("yyyyMMddHHmmss", Locale.ENGLISH)
+                                        val dateFormat = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.ENGLISH)
+                                        val altDateFormat = SimpleDateFormat("yyyyMMddHHmmss", Locale.ENGLISH)
 
-                                while (eventType != XmlPullParser.END_DOCUMENT) {
-                                    when (eventType) {
-                                        XmlPullParser.START_TAG -> {
-                                            when (parser.name) {
-                                                "programme" -> {
-                                                    currentChannel = parser.getAttributeValue(null, "channel")
-                                                    val startStr = parser.getAttributeValue(null, "start") ?: ""
-                                                    val stopStr = parser.getAttributeValue(null, "stop") ?: ""
+                                        while (eventType != XmlPullParser.END_DOCUMENT) {
+                                            if (++eventCount % 500 == 0) coroutineContext.ensureActive()
+                                            when (eventType) {
+                                                XmlPullParser.START_TAG -> {
+                                                    when (parser.name) {
+                                                        "programme" -> {
+                                                            currentChannel = parser.getAttributeValue(null, "channel")
+                                                            val startStr = parser.getAttributeValue(null, "start") ?: ""
+                                                            val stopStr = parser.getAttributeValue(null, "stop") ?: ""
 
-                                                    try {
-                                                        currentStart = if (startStr.contains("+") || startStr.contains("-")) {
-                                                            dateFormat.parse(startStr)?.time ?: 0L
-                                                        } else {
-                                                            altDateFormat.parse(startStr)?.time ?: 0L
+                                                            try {
+                                                                currentStart = if (startStr.contains("+") || startStr.contains("-")) {
+                                                                    dateFormat.parse(startStr)?.time ?: 0L
+                                                                } else {
+                                                                    altDateFormat.parse(startStr)?.time ?: 0L
+                                                                }
+                                                                currentStop = if (stopStr.contains("+") || stopStr.contains("-")) {
+                                                                    dateFormat.parse(stopStr)?.time ?: 0L
+                                                                } else {
+                                                                    altDateFormat.parse(stopStr)?.time ?: 0L
+                                                                }
+                                                            } catch (_: Exception) {
+                                                                currentStart = 0L
+                                                                currentStop = 0L
+                                                            }
+
+                                                            currentTitle = ""
                                                         }
-                                                        currentStop = if (stopStr.contains("+") || stopStr.contains("-")) {
-                                                            dateFormat.parse(stopStr)?.time ?: 0L
-                                                        } else {
-                                                            altDateFormat.parse(stopStr)?.time ?: 0L
+                                                        "title" -> {
+                                                            if (currentChannel != null) {
+                                                                currentTitle = parser.nextText()
+                                                            }
                                                         }
-                                                    } catch (_: Exception) {
-                                                        // Parse error, ignore
-                                                    }
-
-                                                    currentTitle = ""
-                                                    currentDesc = ""
-                                                }
-                                                "title" -> {
-                                                    if (currentChannel != null) {
-                                                        currentTitle = parser.nextText()
                                                     }
                                                 }
-                                                "desc" -> {
-                                                    if (currentChannel != null) {
-                                                        currentDesc = parser.nextText()
+                                                XmlPullParser.END_TAG -> {
+                                                    if (parser.name == "programme" && currentChannel != null) {
+                                                        val inWindow = (currentStop == 0L || currentStop > windowStart) &&
+                                                            currentStart < windowEnd
+                                                        if (currentStart > 0 && currentTitle.isNotBlank() && inWindow) {
+                                                            val program = EpgProgram(currentTitle, "", currentStart, currentStop)
+                                                            combinedData.getOrPut(currentChannel) { mutableListOf() }.add(program)
+                                                            programCount++
+                                                        }
+                                                        currentChannel = null
                                                     }
                                                 }
                                             }
-                                        }
-                                        XmlPullParser.END_TAG -> {
-                                            if (parser.name == "programme" && currentChannel != null) {
-                                                if (currentStart > 0 && currentTitle.isNotBlank()) {
-                                                    val program = EpgProgram(currentTitle, currentDesc, currentStart, currentStop)
-                                                    combinedData.getOrPut(currentChannel) { mutableListOf() }.add(program)
-                                                    programCount++
-                                                }
-                                                currentChannel = null
-                                            }
+                                            eventType = parser.next()
                                         }
                                     }
-                                    eventType = parser.next()
+                                }
+                                if (programCount > 0) {
+                                    setUrlStatus(url, EpgUrlStatus.Active(response.code, com.dinsplayer.app.core.i18n.S.fmtEpgActivePrograms(programCount)))
+                                } else {
+                                    setUrlStatus(url, EpgUrlStatus.Error(com.dinsplayer.app.core.i18n.S.epgEmptyXmltv))
                                 }
                             }
-                            if (programCount > 0) {
-                                setUrlStatus(url, EpgUrlStatus.Active(response.code, com.dinsplayer.app.core.i18n.S.fmtEpgActivePrograms(programCount)))
-                            } else {
-                                setUrlStatus(url, EpgUrlStatus.Error(com.dinsplayer.app.core.i18n.S.epgEmptyXmltv))
-                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error syncing EPG from $url", e)
+                            setUrlStatus(url, EpgUrlStatus.Error(EpgUrlValidator.mapExceptionError(e)))
                         }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error syncing EPG from $url", e)
-                        setUrlStatus(url, EpgUrlStatus.Error(EpgUrlValidator.mapExceptionError(e)))
                     }
-                }
 
-                // Sort programmes by start time
-                val finalData = combinedData.mapValues { entry ->
-                    entry.value.sortedBy { it.startMillis }
+                    // Sort programmes by start time, then publish normalizedIndex BEFORE epgData so
+                    // UI readers recomposing on epgData already see the matching lookup keys.
+                    val finalData = combinedData.mapValues { entry ->
+                        entry.value.sortedBy { it.startMillis }
+                    }
+                    _normalizedIndex.value = finalData.keys.associateBy { key -> normalizeKey(key) }
+                    _epgData.value = finalData
                 }
-                _epgData.value = finalData
-                // Build normalized lookup index for O(1) channel matching in UI
-                _normalizedIndex.value = finalData.keys.associateBy { key -> normalizeKey(key) }
+            } finally {
+                _isLoading.value = false
             }
-        } finally {
-            _isLoading.value = false
         }
+    }
+
+    /**
+     * Binary search for the active programme at [nowMillis] over [programs] sorted by `startMillis`.
+     * Uses half-open interval `[startMillis, stopMillis)` and checks up to 4 preceding entries in
+     * case an XMLTV feed contains an overlapping wrapper programme.
+     */
+    fun findCurrentProgramIndex(programs: List<EpgProgram>, nowMillis: Long): Int {
+        if (programs.isEmpty()) return -1
+        var lo = 0
+        var hi = programs.lastIndex
+        var anchor = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (programs[mid].startMillis <= nowMillis) {
+                anchor = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if (anchor < 0) return -1
+        val minIdx = (anchor - 4).coerceAtLeast(0)
+        for (idx in anchor downTo minIdx) {
+            if (nowMillis < programs[idx].stopMillis) return idx
+        }
+        return -1
+    }
+
+    fun findCurrentProgram(programs: List<EpgProgram>, nowMillis: Long): EpgProgram? {
+        val idx = findCurrentProgramIndex(programs, nowMillis)
+        return if (idx >= 0) programs[idx] else null
+    }
+
+    fun findCurrentAndNext(programs: List<EpgProgram>, nowMillis: Long): Pair<EpgProgram?, EpgProgram?> {
+        val idx = findCurrentProgramIndex(programs, nowMillis)
+        if (idx < 0) return null to null
+        val curr = programs[idx]
+        val nxt = if (idx + 1 < programs.size) programs[idx + 1] else null
+        return curr to nxt
+    }
+
+    fun buildNowMap(data: Map<String, List<EpgProgram>>, nowMillis: Long): Map<String, EpgProgram> {
+        if (data.isEmpty()) return emptyMap()
+        val out = HashMap<String, EpgProgram>(data.size)
+        for ((key, programs) in data) {
+            val curr = findCurrentProgram(programs, nowMillis)
+            if (curr != null) out[key] = curr
+        }
+        return out
     }
 
     /**

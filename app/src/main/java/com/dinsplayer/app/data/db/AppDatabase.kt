@@ -12,7 +12,8 @@ import kotlinx.coroutines.flow.Flow
 
 class Converters {
     @TypeConverter fun fromPlaylistType(v: PlaylistType): String = v.name
-    @TypeConverter fun toPlaylistType(v: String): PlaylistType = PlaylistType.valueOf(v)
+    @TypeConverter fun toPlaylistType(v: String): PlaylistType =
+        runCatching { PlaylistType.valueOf(v) }.getOrDefault(PlaylistType.M3U_URL)
 }
 
 // ── DAO ──────────────────────────────────────────────────────────────────────
@@ -57,6 +58,13 @@ interface PlaylistDao {
     suspend fun setActiveExclusive(id: Long) {
         deactivateAll()
         setActive(id, true)
+    }
+
+    /** Inserts a new active playlist atomically so two rows are never observed active at once. */
+    @Transaction
+    suspend fun insertAndActivate(playlist: Playlist): Long {
+        deactivateAll()
+        return insert(playlist.copy(isActive = true))
     }
 
     @Query("UPDATE playlists SET isActive = :active WHERE id = :id")

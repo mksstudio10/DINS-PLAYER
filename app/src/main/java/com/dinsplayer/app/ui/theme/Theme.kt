@@ -18,27 +18,52 @@ import com.dinsplayer.app.data.KEY_APP_LANGUAGE
 import com.dinsplayer.app.data.KEY_THEME_CUSTOM_ARGB
 import com.dinsplayer.app.data.KEY_THEME_PRESET
 import com.dinsplayer.app.data.settingsDataStore
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+
+private data class ThemeLanguagePrefs(
+    val presetKey: String,
+    val customArgb: Int,
+    val languageCode: String?,
+)
 
 @Composable
 fun DINSPLAYERTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
-    val prefs by context.settingsDataStore.data.collectAsState(initial = null)
-    val presetKey = prefs?.get(KEY_THEME_PRESET) ?: ThemePreset.BLUE.key
-    val customArgb = prefs?.get(KEY_THEME_CUSTOM_ARGB) ?: ThemePreset.BLUE.argb
-    val languageCode = prefs?.get(KEY_APP_LANGUAGE)
-    val appLanguage = remember(languageCode) { AppLanguage.fromCode(languageCode) }
+    // Project only the three keys that style the root theme so unrelated writes (wallpaper slot,
+    // sort toggles, playback progress) never recompose the entire MaterialTheme tree.
+    val themePrefsFlow = remember(context) {
+        context.settingsDataStore.data
+            .map { prefs ->
+                ThemeLanguagePrefs(
+                    presetKey = prefs[KEY_THEME_PRESET] ?: ThemePreset.BLUE.key,
+                    customArgb = prefs[KEY_THEME_CUSTOM_ARGB] ?: ThemePreset.BLUE.argb,
+                    languageCode = prefs[KEY_APP_LANGUAGE],
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val themePrefs by themePrefsFlow.collectAsState(initial = null)
+    val tokens = remember(themePrefs) {
+        val loaded = themePrefs
+        if (loaded != null) resolveThemeTokens(loaded.presetKey, loaded.customArgb)
+        else AppThemeState.tokens
+    }
+    val appLanguage = remember(themePrefs) {
+        val loaded = themePrefs
+        if (loaded != null) AppLanguage.fromCode(loaded.languageCode)
+        else AppLocaleState.currentLanguage
+    }
     val layoutDirection = if (appLanguage.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
 
-    val tokens = remember(presetKey, customArgb) {
-        resolveThemeTokens(presetKey, customArgb)
-    }
-
     SideEffect {
-        if (AppThemeState.tokens != tokens) {
-            AppThemeState.tokens = tokens
-        }
-        if (AppLocaleState.currentLanguage != appLanguage) {
-            AppLocaleState.currentLanguage = appLanguage
+        if (themePrefs != null) {
+            if (AppThemeState.tokens != tokens) {
+                AppThemeState.tokens = tokens
+            }
+            if (AppLocaleState.currentLanguage != appLanguage) {
+                AppLocaleState.currentLanguage = appLanguage
+            }
         }
     }
 

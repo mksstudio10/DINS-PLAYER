@@ -50,6 +50,13 @@ object Media3Manager {
     private val _fallbackStatus = MutableStateFlow("")
     val fallbackStatus: StateFlow<String> = _fallbackStatus
 
+    private val _isActivePlaylistProtected = MutableStateFlow(false)
+    val isActivePlaylistProtected: StateFlow<Boolean> = _isActivePlaylistProtected
+
+    fun setActivePlaylistProtected(protected: Boolean) {
+        _isActivePlaylistProtected.value = protected
+    }
+
     /**
      * [currentChannelId] is optional on purpose: callers that only refresh the list
      * (e.g. LiveTvScreen after re-parsing the playlist) must not clear the channel
@@ -83,6 +90,24 @@ object Media3Manager {
         Handler(Looper.getMainLooper())
     }
     private var pendingFallbackRunnable: Runnable? = null
+
+    // Swapping the video output (2D <-> 360 <-> cinema) can make the codec fail for a moment
+    // even though the stream is healthy. Such errors are retried quietly on the same source.
+    private var lastSurfaceSwitchMs = 0L
+    private var surfaceRecoveryCount = 0
+
+    fun noteVideoSurfaceSwitch() {
+        lastSurfaceSwitchMs = android.os.SystemClock.elapsedRealtime()
+        surfaceRecoveryCount = 0
+    }
+
+    private fun isSurfaceSwitchError(errorCode: Int): Boolean {
+        val recent = android.os.SystemClock.elapsedRealtime() - lastSurfaceSwitchMs < 5_000L
+        val decoderFamily = errorCode in 4000..4999 ||
+            errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_UNSPECIFIED
+        return recent && decoderFamily && surfaceRecoveryCount < 2
+    }
     private var bufferingTimeoutRunnable: Runnable? = null
     private var currentBaseHeaders: Map<String, String> = emptyMap()
     private var drmRetryCount: Int = 0
@@ -196,6 +221,16 @@ object Media3Manager {
 
                         val detail = StreamPlaybackFactory.mapPlaybackError(error, activeStreamCount = 1)
                         android.util.Log.e("Media3Manager", "ExoPlayer Error: [${error.errorCodeName}] ${error.message} cause=$cause httpCode=$httpCode failedUrl=${failedUrl.take(120)}", error)
+                        if (isSurfaceSwitchError(error.errorCode)) {
+                            surfaceRecoveryCount++
+                            android.util.Log.w("Media3Manager", "Decoder error right after surface switch, re-preparing same source (#$surfaceRecoveryCount)")
+                            _state.value = PlayerState.Loading
+                            player?.let { p ->
+                                p.prepare()
+                                p.playWhenReady = true
+                            }
+                            return
+                        }
                         handleSourceFailure(error.errorCode, detail, playSequence.get())
                     }
                 })
@@ -401,12 +436,13 @@ object Media3Manager {
                 val nextIdx = curIdx + 1
                 _state.value = PlayerState.Loading
                 _fallbackStatus.value = strings.fmtSwitchingBackupServer(curIdx + 1, nextIdx + 1)
-                p.stop()
                 val switchRunnable = Runnable {
                     if (seq != playSequence.get()) return@Runnable
                     startSource(nextIdx, seq)
                 }
+                // Assign before p.stop() so its synchronous STATE_IDLE callback does not flash Idle.
                 pendingFallbackRunnable = switchRunnable
+                p.stop()
                 mainHandler.postDelayed(switchRunnable, 1200L)
             }
             FallbackAction.FAIL_ALL -> {

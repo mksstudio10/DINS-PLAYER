@@ -12,33 +12,49 @@ class PlayerService : MediaSessionService() {
 
     companion object {
         private const val CHANNEL_ID = "dins_player_playback"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
+        createNotificationChannel()
+        setMediaNotificationProvider(
+            androidx.media3.session.DefaultMediaNotificationProvider.Builder(this)
+                .setChannelId(CHANNEL_ID)
+                .build()
+        )
         Media3Manager.init(applicationContext)
         initSession()
-        createNotificationChannel()
     }
 
     private fun initSession() {
-        if (mediaSession != null) return
-        val player = Media3Manager.getPlayer() ?: run {
+        val currentPlayer = Media3Manager.getPlayer() ?: run {
             Media3Manager.init(applicationContext)
             Media3Manager.getPlayer()
         } ?: return
 
-        mediaSession = MediaSession.Builder(this, player).build()
+        val existing = mediaSession
+        if (existing != null) {
+            if (existing.player === currentPlayer) return
+            existing.release()
+            mediaSession = null
+        }
+
+        mediaSession = MediaSession.Builder(this, currentPlayer).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
-        if (mediaSession == null) {
-            initSession()
-        }
+        initSession()
         return mediaSession
     }
 
     override fun onDestroy() {
+        isRunning = false
         mediaSession?.run {
             release()
             mediaSession = null

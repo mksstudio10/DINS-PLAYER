@@ -57,7 +57,12 @@ class AudioOffsetProcessor : BaseAudioProcessor() {
             val pad = minOf(delta, cap)
             netShift += pad
             val out = replaceOutputBuffer(pad + remaining)
-            out.put(ByteArray(pad))
+            var left = pad
+            while (left > 0) {
+                val n = minOf(left, ZERO_CHUNK.size)
+                out.put(ZERO_CHUNK, 0, n)
+                left -= n
+            }
             out.put(inputBuffer)
             out.flip()
             return
@@ -85,6 +90,7 @@ class AudioOffsetProcessor : BaseAudioProcessor() {
 
     private companion object {
         const val MAX_PAD_BYTES = 64 * 1024
+        val ZERO_CHUNK = ByteArray(4096)
     }
 }
 

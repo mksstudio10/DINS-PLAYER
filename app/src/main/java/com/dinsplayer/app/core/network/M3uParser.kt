@@ -29,6 +29,8 @@ object M3uParser {
     ).build()
 
     // Tried after the global and premium agents in UserAgents.fetchChain.
+    internal val legacyAgents: List<String> get() = IPTV_USER_AGENTS
+
     private val IPTV_USER_AGENTS = listOf(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
         // IPTV app UAs: some servers whitelist these
@@ -54,7 +56,9 @@ object M3uParser {
                     continuation.invokeOnCancellation { call.cancel() }
                     call.enqueue(object : okhttp3.Callback {
                         override fun onResponse(call: okhttp3.Call, resp: okhttp3.Response) {
-                            continuation.resume(resp)
+                            // A response that arrives after cancellation has no owner; close it
+                            // here or its socket stays checked out of the connection pool.
+                            continuation.resume(resp) { resp.close() }
                         }
                         override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
                             if (continuation.isCancelled) return
@@ -65,14 +69,15 @@ object M3uParser {
 
                 response.use { resp ->
                     if (resp.isSuccessful) {
-                        val contentLength = resp.body?.contentLength() ?: -1L
-                        if (contentLength > 50_000_000L) {
-                            Log.w(TAG, "Playlist too large ($contentLength bytes), skipping this UA")
+                        val responseBody = resp.body ?: return@use
+                        val body = try {
+                            BoundedIo.readText(responseBody)
+                        } catch (e: java.io.IOException) {
+                            Log.w(TAG, "Playlist rejected: ${e.message}")
                             return@use
                         }
-                        val body = resp.body?.string() ?: ""
                         if (isPlaylistContent(body)) {
-                            return@withContext Pair(body, ua)
+                            return@withContext Pair(WebPlaylistExtractor.normalizeIfEmbedded(body), ua)
                         }
                     }
                 }
@@ -85,13 +90,8 @@ object M3uParser {
         return@withContext null
     }
 
-    private fun isPlaylistContent(body: String): Boolean {
-        val cleanBody = body.removePrefix("\uFEFF")
-        val firstNonBlank = cleanBody.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: return false
-        if (firstNonBlank.startsWith("#EXTM3U") || firstNonBlank.startsWith("#EXTINF:")) return true
-        val firstLines = cleanBody.lineSequence().take(30)
-        return firstLines.any { it.trim().startsWith("http://") || it.trim().startsWith("https://") }
-    }
+    private fun isPlaylistContent(body: String): Boolean =
+        WebPlaylistExtractor.isPlaylistContent(body)
 
     suspend fun parsePlaylist(
         playlist: Playlist,
@@ -99,6 +99,8 @@ object M3uParser {
         onProgress: suspend (String) -> Unit = {}
     ): List<Channel> = withContext(Dispatchers.IO) {
         var content = ""
+        var localReader: (() -> java.io.BufferedReader)? = null
+        var localSize = -1L
         var fallbackUa: String? = null
         val playlist = playlist.copy(source = playlist.source.trim())
 
@@ -109,16 +111,28 @@ object M3uParser {
                 val result = fetchWithFallback(playlist.source, customUa)
                     ?: throw Exception("Gagal mengambil playlist. URL tidak bisa diakses atau format tidak didukung.")
                 content = result.first
+                val usedPremium = UserAgents.isPremium(result.second)
+                if (usedPremium) {
+                    PlaylistProtection.markProtected(context, playlist)
+                } else {
+                    PlaylistProtection.unmarkProtected(context, playlist)
+                }
                 // The premium agent only unlocks the download; it must not be copied onto channels.
-                fallbackUa = result.second.takeIf { it.isNotBlank() && !UserAgents.isPremium(it) }
+                fallbackUa = result.second.takeIf { it.isNotBlank() && !usedPremium }
             }
             playlist.source.startsWith("content://") -> {
                 onProgress("Membaca file playlist...")
                 val ctx = context ?: throw Exception("Konteks aplikasi diperlukan untuk membaca file lokal.")
                 val uri = android.net.Uri.parse(playlist.source)
-                content = ctx.contentResolver.openInputStream(uri)?.use { stream ->
-                    stream.bufferedReader(Charsets.UTF_8).readText()
-                } ?: throw Exception("Gagal membaca file dari penyimpanan.")
+                // Fail early with a clear message, then reopen when parsing starts.
+                (ctx.contentResolver.openInputStream(uri) ?: throw Exception("Gagal membaca file dari penyimpanan."))
+                    .close()
+                localReader = {
+                    openUtf8Reader(
+                        ctx.contentResolver.openInputStream(uri)
+                            ?: throw Exception("Gagal membaca file dari penyimpanan.")
+                    )
+                }
             }
             playlist.source.startsWith("file://") || playlist.source.startsWith("/") -> {
                 onProgress("Membaca file playlist...")
@@ -127,9 +141,11 @@ object M3uParser {
                 if (!file.exists() || !file.canRead()) {
                     throw Exception("File tidak ditemukan atau tidak dapat dibaca: $path")
                 }
-                content = file.readText(Charsets.UTF_8)
+                localSize = file.length()
+                localReader = { openUtf8Reader(file.inputStream()) }
             }
-            playlist.source.contains("#EXTM3U") || playlist.source.contains("#EXTINF:") -> {
+            playlist.source.contains("#EXTM3U", ignoreCase = true) ||
+                playlist.source.contains("#EXTINF:", ignoreCase = true) -> {
                 onProgress("Memproses konten M3U...")
                 content = playlist.source
             }
@@ -138,7 +154,8 @@ object M3uParser {
                 val internalFile = if (ctx != null) java.io.File(ctx.filesDir, "playlists/${playlist.source}") else null
                 if (internalFile != null && internalFile.exists() && internalFile.canRead()) {
                     onProgress("Membaca file playlist lokal...")
-                    content = internalFile.readText(Charsets.UTF_8)
+                    localSize = internalFile.length()
+                    localReader = { openUtf8Reader(internalFile.inputStream()) }
                 } else {
                     throw Exception("Format sumber playlist tidak didukung atau file tidak ditemukan.")
                 }
@@ -152,10 +169,56 @@ object M3uParser {
                 ?.takeIf { it.isNotBlank() && it != "EMPTY_UA" && !UserAgents.isPremium(it) }
         }
 
-        val cleanContent = content.removePrefix("\uFEFF")
         onProgress("Memulai parsing playlist...")
-        val channels = parseM3uString(playlist.id, cleanContent, fallbackUa, onProgress)
+        val opener = localReader
+        val channels = if (opener != null) {
+            var streamedChannels: List<Channel>? = null
+            var htmlWrappedContent: String? = null
+            opener().use { reader ->
+                val headBuf = CharArray(2048)
+                reader.mark(headBuf.size)
+                var headLen = 0
+                while (headLen < headBuf.size) {
+                    val n = reader.read(headBuf, headLen, headBuf.size - headLen)
+                    if (n < 0) break
+                    headLen += n
+                }
+                reader.reset()
+                if (headLen > 0 && WebPlaylistExtractor.looksLikeHtml(String(headBuf, 0, headLen))) {
+                    htmlWrappedContent = readBoundedText(reader)
+                } else {
+                    streamedChannels = parseM3uReader(playlist.id, reader, fallbackUa, onProgress, localSize)
+                }
+            }
+            streamedChannels ?: parseM3uString(playlist.id, htmlWrappedContent.orEmpty(), fallbackUa, onProgress)
+        } else {
+            parseM3uString(playlist.id, content.removePrefix("\uFEFF"), fallbackUa, onProgress)
+        }
         return@withContext channels
+    }
+
+    /** UTF-8 reader that drops a leading byte-order mark without copying the content. */
+    private fun openUtf8Reader(stream: java.io.InputStream): java.io.BufferedReader {
+        val reader = java.io.BufferedReader(java.io.InputStreamReader(stream, Charsets.UTF_8), 64 * 1024)
+        reader.mark(1)
+        if (reader.read() != 0xFEFF) reader.reset()
+        return reader
+    }
+
+    /** Reads bounded text from a local HTML-wrapped playlist so normalization avoids OOM. */
+    private fun readBoundedText(reader: java.io.BufferedReader): String {
+        val maxChars = BoundedIo.MAX_PLAYLIST_BYTES.toInt()
+        val sb = StringBuilder()
+        val buf = CharArray(8192)
+        while (true) {
+            val n = reader.read(buf)
+            if (n < 0) break
+            if (sb.length + n > maxChars) {
+                throw PayloadTooLargeException(BoundedIo.MAX_PLAYLIST_BYTES)
+            }
+            sb.append(buf, 0, n)
+        }
+        return sb.toString()
     }
 
     internal suspend fun parseM3uString(
@@ -164,8 +227,31 @@ object M3uParser {
         fallbackUa: String? = null,
         onProgress: suspend (String) -> Unit = {}
     ): List<Channel> {
+        val normalized = WebPlaylistExtractor.normalizeIfEmbedded(m3u)
+        return parseM3uReader(
+            playlistId,
+            java.io.BufferedReader(java.io.StringReader(normalized)),
+            fallbackUa,
+            onProgress,
+            totalChars = normalized.length.toLong(),
+        )
+    }
+
+    private val PIPE_HEADER_SPLIT = Regex(
+        """\||&(?=(?:referer|referrer|origin|user-agent|useragent|http-user-agent)\s*=)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** Parses line by line, so local files never have to be held in memory as one String. */
+    internal suspend fun parseM3uReader(
+        playlistId: Long,
+        reader: java.io.BufferedReader,
+        fallbackUa: String? = null,
+        onProgress: suspend (String) -> Unit = {},
+        // Size of the source in characters or bytes when known; -1 shows a count only.
+        totalChars: Long = -1L,
+    ): List<Channel> {
         val channels = mutableListOf<Channel>()
-        val reader = java.io.BufferedReader(java.io.StringReader(m3u))
 
         // State for the *current* channel being built
         var currentName: String? = null
@@ -199,12 +285,7 @@ object M3uParser {
             val url = rawUrl.substring(0, firstPipe)
             val suffix = rawUrl.substring(firstPipe + 1)
             val headers = suffix
-                .split(
-                    Regex(
-                        """\||&(?=(?:referer|referrer|origin|user-agent|useragent|http-user-agent)\s*=)""",
-                        RegexOption.IGNORE_CASE
-                    )
-                )
+                .split(PIPE_HEADER_SPLIT)
                 .map { it.trim() }
                 .filter { it.contains('=') }
             return url to headers
@@ -331,7 +412,6 @@ object M3uParser {
 
         var lineCount = 0
         var charsRead = 0L
-        val totalChars = m3u.length.toLong().coerceAtLeast(1L)
         var line = reader.readLine()
         
         while (line != null) {
@@ -339,8 +419,12 @@ object M3uParser {
             charsRead += line.length + 1 // +1 for newline character
             
             if (lineCount % 1500 == 0) {
-                val percent = (charsRead * 100 / totalChars).toInt().coerceIn(0, 100)
-                onProgress("Memparsing playlist... $percent%\n(Ditemukan ${channels.size} saluran)")
+                if (totalChars > 0) {
+                    val percent = (charsRead * 100 / totalChars).toInt().coerceIn(0, 100)
+                    onProgress("Memparsing playlist... $percent%\n(Ditemukan ${channels.size} saluran)")
+                } else {
+                    onProgress("Memparsing playlist...\n(Ditemukan ${channels.size} saluran)")
+                }
                 kotlinx.coroutines.yield()
             }
 
@@ -351,7 +435,7 @@ object M3uParser {
             }
 
             when {
-                trimmed.startsWith("#EXTINF:") -> {
+                trimmed.startsWith("#EXTINF:", ignoreCase = true) -> {
                     // Flush previous entry (along with any consecutive backup URLs) before starting new one
                     flushChannel()
                     // Apply any pending state from tags before this EXTINF
@@ -500,7 +584,7 @@ object M3uParser {
                         }
                     }
                 }
-                !trimmed.startsWith("#") -> {
+                !trimmed.startsWith("#") && !trimmed.startsWith("<") && !trimmed.startsWith("-->") -> {
                     // Parse pipe-suffix headers (e.g. "url|Referer=...|User-Agent=...|Origin=...")
                     // Kept local to this URL so URL 1's pipe headers never leak onto backup URL 2.
                     val (cleanUrl, pipeHeaders) = splitPipeSuffix(trimmed)

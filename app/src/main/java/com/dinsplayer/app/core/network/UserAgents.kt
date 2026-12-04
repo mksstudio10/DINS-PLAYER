@@ -32,6 +32,21 @@ object UserAgents {
     /** True for the premium agent, so callers can keep it out of logs and saved fields. */
     fun isPremium(ua: String?): Boolean = ua != null && ua == premium
 
+    internal fun premiumAgent(): String = premium
+
+    /**
+     * Agents to try in order WITHOUT the premium agent (used when probing/saving/downloading
+     * playlists where premium-only sources must stay protected).
+     */
+    fun nonPremiumFetchChain(preferred: String? = null, legacy: List<String> = emptyList()): List<String> {
+        val chain = LinkedHashSet<String>()
+        preferred?.takeIf { it.isNotBlank() && it != "EMPTY_UA" && !isPremium(it) }?.let { chain.add(it) }
+        chain.add(GLOBAL_1)
+        chain.add(GLOBAL_2)
+        legacy.filterTo(chain) { it != "EMPTY_UA" && !isPremium(it) }
+        return chain.toList()
+    }
+
     /**
      * Agents to try in order. [preferred] (a user-chosen agent) goes first when set.
      * [legacy] agents the caller already had are kept after the premium agent so existing
@@ -39,11 +54,11 @@ object UserAgents {
      */
     fun fetchChain(preferred: String? = null, legacy: List<String> = emptyList()): List<String> {
         val chain = LinkedHashSet<String>()
-        preferred?.takeIf { it.isNotBlank() }?.let { chain.add(it) }
+        preferred?.takeIf { it.isNotBlank() && it != "EMPTY_UA" }?.let { chain.add(it) }
         chain.add(GLOBAL_1)
         chain.add(GLOBAL_2)
         chain.add(premium)
-        chain.addAll(legacy)
+        legacy.filterTo(chain) { it != "EMPTY_UA" }
         return chain.toList()
     }
 }

@@ -41,6 +41,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.input.pointer.pointerInput
@@ -295,9 +296,7 @@ private fun PortraitLayout(
     // Pre-compute current program per EPG channel key — updated once per epgData change
     val now = System.currentTimeMillis()
     val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> = remember(epgData, now / 60_000L) {
-        epgData.mapNotNull { (key, programs) ->
-            programs.find { it.startMillis <= now && now < it.stopMillis }?.let { key to it }
-        }.toMap()
+        com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, now)
     }
 
     val filtered = remember(selectedGroup, searchQuery, channels) {
@@ -319,14 +318,16 @@ private fun PortraitLayout(
         }
     }
 
-    val focusTargetChannelId = remember(filtered, activeChannelId, listState.firstVisibleItemIndex) {
-        val visibleIds = listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
-            filtered.getOrNull(info.index)?.id
-        }
-        when {
-            activeChannelId in visibleIds -> activeChannelId
-            visibleIds.isNotEmpty() -> visibleIds.first()
-            else -> filtered.getOrNull(initialIndex)?.id ?: filtered.firstOrNull()?.id
+    val focusTargetChannelId by remember(filtered, activeChannelId, initialIndex) {
+        derivedStateOf {
+            val visibleIds = listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                filtered.getOrNull(info.index)?.id
+            }
+            when {
+                activeChannelId in visibleIds -> activeChannelId
+                visibleIds.isNotEmpty() -> visibleIds.first()
+                else -> filtered.getOrNull(initialIndex)?.id ?: filtered.firstOrNull()?.id
+            }
         }
     }
 
@@ -501,9 +502,7 @@ private fun LandscapeLayout(
 
     val now2 = System.currentTimeMillis()
     val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> = remember(epgData, now2 / 60_000L) {
-        epgData.mapNotNull { (key, programs) ->
-            programs.find { it.startMillis <= now2 && now2 < it.stopMillis }?.let { key to it }
-        }.toMap()
+        com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, now2)
     }
 
     val filtered = remember(selectedGroup, searchQuery, channels) {
@@ -530,25 +529,29 @@ private fun LandscapeLayout(
     }
     val categoryListState = rememberLazyListState(initialFirstVisibleItemIndex = initialGroupIndex)
 
-    val focusTargetGroup = remember(groups, selectedGroup, categoryListState.firstVisibleItemIndex) {
-        val visibleGroups = categoryListState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
-            groups.getOrNull(info.index)
-        }
-        when {
-            selectedGroup in visibleGroups -> selectedGroup
-            visibleGroups.isNotEmpty() -> visibleGroups.first()
-            else -> groups.getOrNull(initialGroupIndex) ?: groups.firstOrNull()
+    val focusTargetGroup by remember(groups, selectedGroup, initialGroupIndex) {
+        derivedStateOf {
+            val visibleGroups = categoryListState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                groups.getOrNull(info.index)
+            }
+            when {
+                selectedGroup in visibleGroups -> selectedGroup
+                visibleGroups.isNotEmpty() -> visibleGroups.first()
+                else -> groups.getOrNull(initialGroupIndex) ?: groups.firstOrNull()
+            }
         }
     }
 
-    val focusTargetChannelId = remember(filtered, activeChannelId, listState.firstVisibleItemIndex) {
-        val visibleIds = listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
-            filtered.getOrNull(info.index)?.id
-        }
-        when {
-            activeChannelId in visibleIds -> activeChannelId
-            visibleIds.isNotEmpty() -> visibleIds.first()
-            else -> filtered.getOrNull(initialIndex)?.id ?: filtered.firstOrNull()?.id
+    val focusTargetChannelId by remember(filtered, activeChannelId, initialIndex) {
+        derivedStateOf {
+            val visibleIds = listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                filtered.getOrNull(info.index)?.id
+            }
+            when {
+                activeChannelId in visibleIds -> activeChannelId
+                visibleIds.isNotEmpty() -> visibleIds.first()
+                else -> filtered.getOrNull(initialIndex)?.id ?: filtered.firstOrNull()?.id
+            }
         }
     }
 
@@ -878,8 +881,16 @@ private fun MenuChannelRow(
         ) {
             val defaultLogo = painterResource(R.drawable.ic_default_channel_logo)
             if (channel.logoUrl.isNotBlank()) {
+                val logoContext = LocalContext.current
+                val logoRequest = remember(channel.logoUrl, logoContext) {
+                    coil.request.ImageRequest.Builder(logoContext)
+                        .data(channel.logoUrl)
+                        .size(128, 128)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = channel.logoUrl,
+                    model = logoRequest,
                     placeholder = defaultLogo,
                     error = defaultLogo,
                     fallback = defaultLogo,

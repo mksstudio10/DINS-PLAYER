@@ -122,10 +122,11 @@ object MultiStreamManager {
     private val mainHandler: Handler by lazy(LazyThreadSafetyMode.NONE) {
         Handler(Looper.getMainLooper())
     }
-    private val playExecutors = Array(MAX_SLOTS) {
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, "MultiStream-Worker-$it").apply { isDaemon = true }
-        }
+    private val workerCounter = java.util.concurrent.atomic.AtomicInteger(1)
+    // Shared fixed pool rather than one single-thread executor per slot so a hung HTTP sniff
+    // on an old channel does not queue up a new channel pick on the same slot.
+    private val playExecutor = Executors.newFixedThreadPool(MAX_SLOTS) { r ->
+        Thread(r, "MultiStream-Worker-${workerCounter.getAndIncrement()}").apply { isDaemon = true }
     }
 
     private fun cancelSlotFallback(slotIndex: Int) {
@@ -221,7 +222,7 @@ object MultiStreamManager {
             if (source.origin.isNotBlank()) put("Origin", source.origin)
         }
 
-        playExecutors[slotIndex].execute {
+        playExecutor.execute {
             try {
                 val okClient = sharedOkHttpClient ?: StreamPlaybackFactory.createBaseOkHttpClient()
                 val drmProv = sharedDrmProvider ?: StreamPlaybackFactory.createDrmProvider(okClient)
@@ -306,15 +307,16 @@ object MultiStreamManager {
                 slotDrmRetries[slotIndex] = 0
                 val nextIdx = curIdx + 1
                 cancelSlotFallback(slotIndex)
-                targetPlayer.stop()
-                updateSlot(slotIndex) { it.copy(playerState = PlayerState.Loading) }
                 val switchRunnable = Runnable {
                     val liveIdx = findSlotIndex(targetPlayer)
                     if (liveIdx < 0 || seq != seqCounter.get()) return@Runnable
                     val liveChannel = _slots.value.getOrNull(liveIdx)?.channel ?: return@Runnable
                     loadSlotSource(liveIdx, liveChannel, nextIdx)
                 }
+                // Assign before targetPlayer.stop() so synchronous STATE_IDLE does not override Loading.
                 pendingSlotFallbacks[slotIndex] = switchRunnable
+                targetPlayer.stop()
+                updateSlot(slotIndex) { it.copy(playerState = PlayerState.Loading) }
                 mainHandler.postDelayed(switchRunnable, 1000L)
             }
             FallbackAction.FAIL_ALL -> {
@@ -421,6 +423,32 @@ object MultiStreamManager {
         _slots.value = List(MAX_SLOTS) { MultiSlotState(it) }
     }
 
+    /** True while at least one slot player exists, i.e. a session survived in this process. */
+    fun hasSession(): Boolean = players.any { it != null }
+
+    /**
+     * Stops every slot from decoding and pulling its stream while the screen is in the
+     * background. Up to four hardware decoders otherwise stay busy and starve the next player.
+     */
+    fun pauseAll() {
+        runOnMain {
+            for (player in players) player?.playWhenReady = false
+        }
+    }
+
+    /** Counterpart of [pauseAll]; live streams rejoin the live edge instead of the old position. */
+    fun resumeAll() {
+        runOnMain {
+            for (i in 0 until MAX_SLOTS) {
+                val player = players[i] ?: continue
+                if (_slots.value.getOrNull(i)?.channel == null) continue
+                player.seekToDefaultPosition()
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.playWhenReady = true
+            }
+        }
+    }
+
     private fun buildPlayerForSlot(slotIndex: Int, context: Context) {
         val audioProcessor = audioProcessors[slotIndex]
         val renderersFactory = StreamPlaybackFactory.createRenderersFactory(context, audioProcessor)
@@ -429,13 +457,14 @@ object MultiStreamManager {
             context,
             cap720p = _cap720p.value && populatedCount >= 2
         )
-        // Profil buffer ringan per slot: 8s / 24MB agar 4 stream stabil tanpa OOM
+        // Profil buffer ringan per slot: 8s / 24MB tanpa backBuffer agar 4 stream stabil tanpa OOM
         val loadControl = StreamPlaybackFactory.createDefaultLoadControl(
             maxBufferMs = 8_000,
             targetBufferBytes = 24 * 1024 * 1024,
             minBufferMs = 3_000,
             bufferForPlaybackMs = 1_500,
             bufferForPlaybackAfterRebufferMs = 2_500,
+            backBufferMs = 0,
         )
 
         val player = ExoPlayer.Builder(context)
@@ -474,6 +503,15 @@ object MultiStreamManager {
                     else -> return
                 }
                 updateSlot(idx) { it.copy(playerState = state) }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val idx = findSlotIndex(player)
+                if (idx < 0) return
+                if (player.playbackState == Player.STATE_READY) {
+                    val state = if (isPlaying) PlayerState.Playing else PlayerState.Paused
+                    updateSlot(idx) { it.copy(playerState = state) }
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {

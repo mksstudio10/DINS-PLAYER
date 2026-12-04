@@ -63,7 +63,12 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         activeInstances = (activeInstances - 1).coerceAtLeast(0)
-        if (isFinishing && activeInstances == 0) {
+        if (
+            isFinishing &&
+            activeInstances == 0 &&
+            !com.dinsplayer.app.core.player.PlayerService.isRunning &&
+            !com.dinsplayer.app.features.player.PlayerActivity.hasActiveInstance()
+        ) {
             Media3Manager.release()
         }
     }

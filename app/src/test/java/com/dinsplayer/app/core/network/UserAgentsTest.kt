@@ -44,5 +44,15 @@ class UserAgentsTest {
     fun premiumIsNotOfferedInTheStreamTestPicker() {
         assertTrue(UserAgentOption.values().none { it.value.contains("Premium", ignoreCase = true) })
     }
+
+    @Test
+    fun emptyUaSentinelIsFilteredFromChains() {
+        val full = UserAgents.fetchChain(preferred = "EMPTY_UA", legacy = listOf("EMPTY_UA", "VLC"))
+        val nonPrem = UserAgents.nonPremiumFetchChain(preferred = "EMPTY_UA", legacy = listOf("EMPTY_UA", "VLC"))
+        assertFalse(full.contains("EMPTY_UA"))
+        assertFalse(nonPrem.contains("EMPTY_UA"))
+        assertEquals(UserAgents.GLOBAL_1, full.first())
+        assertEquals(UserAgents.GLOBAL_1, nonPrem.first())
+    }
 }
 

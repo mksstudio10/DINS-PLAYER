@@ -5,10 +5,12 @@ import android.app.Activity
 import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -45,6 +47,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +60,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.dinsplayer.app.core.player.Media3Manager
 import com.dinsplayer.app.data.models.VideoFile
 import com.dinsplayer.app.data.models.VideoFolder
@@ -94,8 +100,20 @@ fun LokalScreen(
     var folders by remember { mutableStateOf<List<VideoFolder>>(emptyList()) }
     var selectedFolder by remember { mutableStateOf<VideoFolder?>(null) }
     var folderVideos by remember { mutableStateOf<List<VideoFile>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(false) }
-    var nowPlayingVideo by remember { mutableStateOf<VideoFile?>(null) }
+    var isLoadingFolders by remember { mutableStateOf(false) }
+    var isLoadingVideos by remember { mutableStateOf(false) }
+    var permissionDeniedOnce by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasPermission = checkStoragePermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     
     // View mode and sort order live in DataStore, not in remember{}: AnimatedContent in
     // MobileAppScreen drops this composable when the user switches tabs, so local state
@@ -112,8 +130,10 @@ fun LokalScreen(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        hasPermission = storagePermissions.all { grants[it] == true }
+    ) {
+        val granted = checkStoragePermission(context)
+        hasPermission = granted
+        if (!granted) permissionDeniedOnce = true
     }
 
     // RESULT_OK only means the system dialog was confirmed. The row can still be gone
@@ -140,9 +160,9 @@ fun LokalScreen(
 
     LaunchedEffect(hasPermission, refreshTrigger) {
         if (hasPermission) {
-            isLoading = true
+            isLoadingFolders = true
             folders = withContext(Dispatchers.IO) { scanVideoFolders(context) }
-            isLoading = false
+            isLoadingFolders = false
         }
     }
 
@@ -154,16 +174,32 @@ fun LokalScreen(
 
     LaunchedEffect(selectedFolder, refreshTrigger) {
         val f = selectedFolder ?: return@LaunchedEffect
-        isLoading = true
+        isLoadingVideos = true
         folderVideos = withContext(Dispatchers.IO) { scanVideosInFolder(context, f.path) }
-        isLoading = false
+        isLoadingVideos = false
     }
+
+    val isLoading = if (selectedFolder == null) isLoadingFolders else isLoadingVideos
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (!hasPermission) {
             PermissionRequest(
                 firstFocusRequester = effectiveFirstFocusRequester,
-                onRequest = { permissionLauncher.launch(storagePermissions) }
+                onRequest = {
+                    val hostActivity = context as? Activity
+                    val shouldShowRationale = hostActivity != null && storagePermissions.any { perm ->
+                        androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(hostActivity, perm)
+                    }
+                    if (permissionDeniedOnce && !shouldShowRationale) {
+                        val settingsIntent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        runCatching { context.startActivity(settingsIntent) }
+                    } else {
+                        permissionLauncher.launch(storagePermissions)
+                    }
+                }
             )
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -192,10 +228,12 @@ fun LokalScreen(
                     }
                 } else if (selectedFolder == null) {
                     // Folder list
-                    val sortedFolders = when (sortMode) {
-                        0 -> folders // Default Date
-                        1 -> folders.sortedBy { it.name }
-                        else -> folders.sortedByDescending { it.totalSize }
+                    val sortedFolders = remember(folders, sortMode) {
+                        when (sortMode) {
+                            0 -> folders // Default Date
+                            1 -> folders.sortedBy { it.name }
+                            else -> folders.sortedByDescending { it.totalSize }
+                        }
                     }
                     if (folders.isEmpty()) {
                         EmptyState(com.dinsplayer.app.core.i18n.S.noChannels)
@@ -234,10 +272,12 @@ fun LokalScreen(
                     }
                 } else {
                     // Video list inside folder
-                    val sortedVideos = when (sortMode) {
-                        0 -> folderVideos // Default is by date descending
-                        1 -> folderVideos.sortedBy { it.name }
-                        else -> folderVideos.sortedByDescending { it.size }
+                    val sortedVideos = remember(folderVideos, sortMode) {
+                        when (sortMode) {
+                            0 -> folderVideos // Default is by date descending
+                            1 -> folderVideos.sortedBy { it.name }
+                            else -> folderVideos.sortedByDescending { it.size }
+                        }
                     }
                     if (folderVideos.isEmpty()) {
                         EmptyState(com.dinsplayer.app.core.i18n.S.localEmptyHint)
@@ -391,8 +431,16 @@ private fun FolderCard(
             contentAlignment = Alignment.Center
         ) {
             if (folder.thumbnailUri.isNotBlank()) {
+                val thumbContext = LocalContext.current
+                val thumbRequest = remember(folder.thumbnailUri, thumbContext) {
+                    ImageRequest.Builder(thumbContext)
+                        .data(folder.thumbnailUri)
+                        .size(160, 160)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = folder.thumbnailUri,
+                    model = thumbRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -447,8 +495,16 @@ private fun VideoCard(
             contentAlignment = Alignment.Center
         ) {
             if (video.thumbnailUri.isNotBlank()) {
+                val thumbContext = LocalContext.current
+                val thumbRequest = remember(video.thumbnailUri, thumbContext) {
+                    ImageRequest.Builder(thumbContext)
+                        .data(video.thumbnailUri)
+                        .size(240, 156)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = video.thumbnailUri,
+                    model = thumbRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -606,8 +662,16 @@ private fun FolderCardGrid(
             contentAlignment = Alignment.Center
         ) {
             if (folder.thumbnailUri.isNotBlank()) {
+                val thumbContext = LocalContext.current
+                val thumbRequest = remember(folder.thumbnailUri, thumbContext) {
+                    ImageRequest.Builder(thumbContext)
+                        .data(folder.thumbnailUri)
+                        .size(280, 280)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = folder.thumbnailUri,
+                    model = thumbRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -656,8 +720,16 @@ private fun VideoCardGrid(
             contentAlignment = Alignment.Center
         ) {
             if (video.thumbnailUri.isNotBlank()) {
+                val thumbContext = LocalContext.current
+                val thumbRequest = remember(video.thumbnailUri, thumbContext) {
+                    ImageRequest.Builder(thumbContext)
+                        .data(video.thumbnailUri)
+                        .size(320, 180)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = video.thumbnailUri,
+                    model = thumbRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -742,26 +814,27 @@ private fun checkStoragePermission(context: Context): Boolean {
     return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
 }
 
+private fun videoCollectionUri(): Uri =
+    if (Build.VERSION.SDK_INT >= 29) {
+        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+    } else {
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    }
+
 private fun scanVideoFolders(context: Context): List<VideoFolder> {
     val folderMap = mutableMapOf<String, VideoFolder>()
-    val collection = if (Build.VERSION.SDK_INT >= 29)
-        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-    else
-        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    val collection = videoCollectionUri()
 
     val projection = arrayOf(
         MediaStore.Video.Media._ID,
-        MediaStore.Video.Media.DISPLAY_NAME,
         MediaStore.Video.Media.DATA,
         MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-        MediaStore.Video.Media.BUCKET_ID,
         MediaStore.Video.Media.SIZE,
     )
 
     context.contentResolver.query(collection, projection, null, null, "${MediaStore.Video.Media.DATE_ADDED} DESC")
         ?.use { cursor ->
             val idCol      = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-            val nameCol    = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
             val dataCol    = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
             val bucketCol  = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
             val sizeCol    = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
@@ -772,7 +845,7 @@ private fun scanVideoFolders(context: Context): List<VideoFolder> {
                 val path       = cursor.getString(dataCol) ?: continue
                 val size       = cursor.getLong(sizeCol)
                 val folderPath = path.substringBeforeLast("/")
-                val thumbUri   = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id).toString()
+                val thumbUri   = ContentUris.withAppendedId(collection, id).toString()
 
                 val existing = folderMap[folderPath]
                 folderMap[folderPath] = VideoFolder(
@@ -789,10 +862,7 @@ private fun scanVideoFolders(context: Context): List<VideoFolder> {
 
 private fun scanVideosInFolder(context: Context, folderPath: String): List<VideoFile> {
     val videos = mutableListOf<VideoFile>()
-    val collection = if (Build.VERSION.SDK_INT >= 29)
-        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-    else
-        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    val collection = videoCollectionUri()
 
     val projection = arrayOf(
         MediaStore.Video.Media._ID,
@@ -802,10 +872,10 @@ private fun scanVideosInFolder(context: Context, folderPath: String): List<Video
         MediaStore.Video.Media.SIZE,
         MediaStore.Video.Media.DATE_ADDED,
     )
-    val selection = "${MediaStore.Video.Media.DATA} LIKE ?"
-    val args      = arrayOf("$folderPath/%")
 
-    context.contentResolver.query(collection, projection, selection, args, "${MediaStore.Video.Media.DATE_ADDED} DESC")
+    // Filter exact parent folder in Kotlin: SQL LIKE "$folderPath/%" matches nested subfolders
+    // and treats '_' or '%' inside folder names as wildcards.
+    context.contentResolver.query(collection, projection, null, null, "${MediaStore.Video.Media.DATE_ADDED} DESC")
         ?.use { cursor ->
             val idCol       = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             val nameCol     = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
@@ -815,8 +885,9 @@ private fun scanVideosInFolder(context: Context, folderPath: String): List<Video
             val dateCol     = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
 
             while (cursor.moveToNext()) {
-                val id   = cursor.getLong(idCol)
                 val path = cursor.getString(dataCol) ?: continue
+                if (path.substringBeforeLast("/") != folderPath) continue
+                val id = cursor.getLong(idCol)
                 videos.add(VideoFile(
                     id           = id,
                     name         = cursor.getString(nameCol) ?: "Video",
@@ -825,7 +896,7 @@ private fun scanVideosInFolder(context: Context, folderPath: String): List<Video
                     duration     = cursor.getLong(durationCol),
                     size         = cursor.getLong(sizeCol),
                     dateAdded    = cursor.getLong(dateCol),
-                    thumbnailUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id).toString(),
+                    thumbnailUri = ContentUris.withAppendedId(collection, id).toString(),
                 ))
             }
         }
@@ -964,7 +1035,7 @@ private fun DeleteConfirmDialog(
 }
 
 private fun videoContentUri(video: VideoFile): Uri =
-    ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, video.id)
+    ContentUris.withAppendedId(videoCollectionUri(), video.id)
 
 private fun executeDeleteVideo(
     context: Context,

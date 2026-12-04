@@ -21,6 +21,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -30,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.datastore.preferences.core.edit
 import com.dinsplayer.app.data.KEY_LIVETV_GRID
 import com.dinsplayer.app.data.settingsDataStore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +70,8 @@ import com.dinsplayer.app.ui.theme.TextPrimary
 import com.dinsplayer.app.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
@@ -78,6 +83,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
     val playlists by db.playlistDao().observeAll().collectAsState(initial = emptyList())
     
     var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+    var channelItems by remember { mutableStateOf<List<ChannelItem>>(emptyList()) }
     var groups by remember { mutableStateOf<List<String>>(listOf("Semua")) }
     var selectedGroup by remember { mutableStateOf("Semua") }
     
@@ -111,7 +117,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
     }
 
     fun syncLiveChannelsToPlayer(): List<ChannelItem> {
-        val items = channels.toChannelItems()
+        val items = channelItems.ifEmpty { channels.toChannelItems() }
         Media3Manager.setActiveChannels(items)
         return items
     }
@@ -132,20 +138,18 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
     }
 
     val scope = rememberCoroutineScope()
-    val isGridFlow = remember { context.settingsDataStore.data }
-    val isGridPref by isGridFlow.collectAsState(initial = null)
-    var isGridView by remember { mutableStateOf(false) }
-
-    LaunchedEffect(isGridPref) {
-        isGridPref?.get(KEY_LIVETV_GRID)?.let { isGridView = it }
+    val isGridFlow = remember(context) {
+        context.settingsDataStore.data
+            .map { it[KEY_LIVETV_GRID] ?: false }
+            .distinctUntilChanged()
     }
+    val isGridView by isGridFlow.collectAsState(initial = false)
 
     fun toggleGridView() {
-        val newMode = !isGridView
-        isGridView = newMode
+        val nextMode = !isGridView
         scope.launch {
             context.settingsDataStore.edit { prefs ->
-                prefs[KEY_LIVETV_GRID] = newMode
+                prefs[KEY_LIVETV_GRID] = nextMode
             }
         }
     }
@@ -163,11 +167,15 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
             epgMinute = System.currentTimeMillis() / 60_000L
         }
     }
-    val epgNow = System.currentTimeMillis()
-    val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> = remember(epgData, epgMinute) {
-        epgData.mapNotNull { (key, programs) ->
-            programs.find { it.startMillis <= epgNow && epgNow < it.stopMillis }?.let { key to it }
-        }.toMap()
+    val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> by produceState(
+        initialValue = emptyMap(),
+        epgData,
+        epgMinute,
+    ) {
+        val snapMs = System.currentTimeMillis()
+        value = withContext(Dispatchers.Default) {
+            com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, snapMs)
+        }
     }
 
     // Derive a stable reload key from only the fields that affect what gets loaded.
@@ -180,12 +188,16 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
         "${activePlaylist?.id}|${activePlaylist?.type}|${activePlaylist?.source}|${activePlaylist?.serverUrl}|${activePlaylist?.username}"
     }
 
-    LaunchedEffect(reloadKey, initialPlaylistId) {
+    LaunchedEffect(reloadKey) {
         exitMultiSelect()
         if (playlists.isEmpty() || activePlaylist == null) {
             channels = emptyList()
+            channelItems = emptyList()
             groups = emptyList()
+            errorMessage = ""
+            loadingMessage = ""
             Media3Manager.setActiveChannels(emptyList())
+            Media3Manager.setActivePlaylistProtected(false)
             return@LaunchedEffect
         }
 
@@ -193,25 +205,34 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
 
         isLoading = true
         errorMessage = ""
+        loadingMessage = if (targetPlaylist.type == PlaylistType.XTREAM) "Menghubungkan ke Xtream..." else ""
+        val updateProgress: suspend (String) -> Unit = { msg ->
+            withContext(Dispatchers.Main) { loadingMessage = msg }
+        }
         try {
-            val fetchedChannels = withContext(Dispatchers.IO) {
-                if (targetPlaylist.type == PlaylistType.XTREAM) {
-                    loadingMessage = "Menghubungkan ke Xtream..."
-                    XtreamParser.fetchChannels(targetPlaylist) { msg ->
-                        loadingMessage = msg
-                    }
+            val (fetchedChannels, fetchedItems, uniqueGroups) = withContext(Dispatchers.IO) {
+                val list = if (targetPlaylist.type == PlaylistType.XTREAM) {
+                    XtreamParser.fetchChannels(targetPlaylist, context, updateProgress)
                 } else {
-                    M3uParser.parsePlaylist(targetPlaylist, context) { msg ->
-                        loadingMessage = msg
-                    }
+                    M3uParser.parsePlaylist(targetPlaylist, context, updateProgress)
                 }
+                Triple(
+                    list,
+                    list.toChannelItems(),
+                    list.map { it.groupTitle }.filter { it.isNotBlank() }.distinct().sorted(),
+                )
             }
             channels = fetchedChannels
+            channelItems = fetchedItems
             // Push channel list to Media3Manager so PlayerScreen can use it for in-player menu
-            Media3Manager.setActiveChannels(fetchedChannels.toChannelItems())
-            val uniqueGroups = fetchedChannels.map { it.groupTitle }.filter { it.isNotBlank() }.distinct().sorted()
+            Media3Manager.setActiveChannels(fetchedItems)
+            Media3Manager.setActivePlaylistProtected(
+                com.dinsplayer.app.core.network.PlaylistProtection.isProtected(targetPlaylist)
+            )
             groups = listOf("Semua") + uniqueGroups
             if (selectedGroup !in groups) selectedGroup = "Semua"
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             errorMessage = e.message ?: "Gagal memuat playlist"
         } finally {
@@ -220,11 +241,19 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
     }
 
 
-    val filtered = remember(selectedGroup, searchQuery, channels) {
-        channels.filter { ch ->
-            val groupMatch = selectedGroup == "Semua" || ch.groupTitle == selectedGroup
-            val searchMatch = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
-            groupMatch && searchMatch
+    val filtered by produceState(
+        initialValue = channels,
+        selectedGroup,
+        searchQuery,
+        channels,
+    ) {
+        if (searchQuery.isNotBlank()) delay(120L)
+        value = withContext(Dispatchers.Default) {
+            channels.filter { ch ->
+                val groupMatch = selectedGroup == "Semua" || ch.groupTitle == selectedGroup
+                val searchMatch = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
+                groupMatch && searchMatch
+            }
         }
     }
 
@@ -348,6 +377,18 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                 }
                 // Multi TV: pilih mode multi-select atau buka layar Multi TV langsung
                 Box {
+                    val selectChannelsFocusRequester = remember { FocusRequester() }
+                    val blankScreenFocusRequester = remember { FocusRequester() }
+
+                    LaunchedEffect(showMultiMenu, channels.isEmpty()) {
+                        if (showMultiMenu) {
+                            delay(50L)
+                            runCatching {
+                                (if (channels.isNotEmpty()) selectChannelsFocusRequester else blankScreenFocusRequester).requestFocus()
+                            }
+                        }
+                    }
+
                     IconButton(
                         onClick = { showMultiMenu = true },
                         modifier = Modifier.tvFocusRing(CircleShape)
@@ -364,13 +405,34 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                         onDismissRequest = { showMultiMenu = false },
                         containerColor = BgDialog,
                     ) {
+                        var isSelectFocused by remember { mutableStateOf(false) }
+                        var isBlankFocused by remember { mutableStateOf(false) }
+
                         DropdownMenuItem(
-                            text = { Text(com.dinsplayer.app.core.i18n.S.selectChannelsMenu, color = TextPrimary) },
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .defaultMinSize(minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSelectFocused) AccentBlue.copy(alpha = 0.28f) else Color.Transparent)
+                                .border(
+                                    width = if (isSelectFocused) 2.5.dp else 0.dp,
+                                    color = if (isSelectFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .focusRequester(selectChannelsFocusRequester)
+                                .onFocusChanged { isSelectFocused = it.isFocused || it.hasFocus },
+                            text = {
+                                Text(
+                                    com.dinsplayer.app.core.i18n.S.selectChannelsMenu,
+                                    color = if (isSelectFocused) Color.White else TextPrimary,
+                                    fontWeight = if (isSelectFocused) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.Filled.Checklist,
                                     contentDescription = null,
-                                    tint = AccentBlue,
+                                    tint = if (isSelectFocused) Color.White else AccentBlue,
                                     modifier = Modifier.size(18.dp),
                                 )
                             },
@@ -382,12 +444,30 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text(com.dinsplayer.app.core.i18n.S.openBlankScreenMenu, color = TextPrimary) },
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .defaultMinSize(minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isBlankFocused) AccentBlue.copy(alpha = 0.28f) else Color.Transparent)
+                                .border(
+                                    width = if (isBlankFocused) 2.5.dp else 0.dp,
+                                    color = if (isBlankFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .focusRequester(blankScreenFocusRequester)
+                                .onFocusChanged { isBlankFocused = it.isFocused || it.hasFocus },
+                            text = {
+                                Text(
+                                    com.dinsplayer.app.core.i18n.S.openBlankScreenMenu,
+                                    color = if (isBlankFocused) Color.White else TextPrimary,
+                                    fontWeight = if (isBlankFocused) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.Filled.Dashboard,
                                     contentDescription = null,
-                                    tint = TextSecondary,
+                                    tint = if (isBlankFocused) Color.White else TextSecondary,
                                     modifier = Modifier.size(18.dp),
                                 )
                             },
@@ -520,7 +600,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(filtered, key = { it.id }, contentType = { "channel_grid" }) { channel ->
-                            val epgProgram = remember(channel.id, epgNowMap) {
+                            val epgProgram = remember(channel.id, epgNowMap, normalizedIndex) {
                                 com.dinsplayer.app.core.epg.EpgManager
                                     .resolve(channel.tvgId, channel.name, epgNowMap, normalizedIndex)
                             }
@@ -550,7 +630,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(filtered, key = { it.id }, contentType = { "channel_row" }) { channel ->
-                            val epgProgram = remember(channel.id, epgNowMap) {
+                            val epgProgram = remember(channel.id, epgNowMap, normalizedIndex) {
                                 com.dinsplayer.app.core.epg.EpgManager
                                     .resolve(channel.tvgId, channel.name, epgNowMap, normalizedIndex)
                             }
@@ -653,12 +733,16 @@ private fun ChannelRow(
         ) {
             val defaultLogo = painterResource(R.drawable.ic_default_channel_logo)
             if (channel.logoUrl.isNotBlank()) {
-                AsyncImage(
-                    model = coil.request.ImageRequest.Builder(LocalContext.current)
+                val logoContext = LocalContext.current
+                val logoRequest = remember(channel.logoUrl, logoContext) {
+                    coil.request.ImageRequest.Builder(logoContext)
                         .data(channel.logoUrl)
-                        .crossfade(true)
-                        .crossfade(200)
-                        .build(),
+                        .size(160, 160)
+                        .crossfade(false)
+                        .build()
+                }
+                AsyncImage(
+                    model = logoRequest,
                     placeholder = defaultLogo,
                     error = defaultLogo,
                     fallback = defaultLogo,
@@ -763,12 +847,16 @@ private fun ChannelGridCard(
         ) {
             val defaultLogo = painterResource(R.drawable.ic_default_channel_logo)
             if (channel.logoUrl.isNotBlank()) {
-                AsyncImage(
-                    model = coil.request.ImageRequest.Builder(LocalContext.current)
+                val logoContext = LocalContext.current
+                val logoRequest = remember(channel.logoUrl, logoContext) {
+                    coil.request.ImageRequest.Builder(logoContext)
                         .data(channel.logoUrl)
-                        .crossfade(true)
-                        .crossfade(200)
-                        .build(),
+                        .size(160, 160)
+                        .crossfade(false)
+                        .build()
+                }
+                AsyncImage(
+                    model = logoRequest,
                     placeholder = defaultLogo,
                     error = defaultLogo,
                     fallback = defaultLogo,

@@ -1,7 +1,11 @@
 package com.dinsplayer.app.data
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -30,10 +34,29 @@ object PlayerSettings {
     var audioSyncMs: Long = 0L
         private set
 
+    @Volatile
     private var loaded = false
 
-    @Synchronized
+    fun preloadAsync(context: Context) {
+        if (loaded) return
+        val appCtx = context.applicationContext
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            load(appCtx)
+            com.dinsplayer.app.core.player.Media3Manager.setAudioSyncMs(audioSyncMs)
+        }
+    }
+
     fun load(context: Context) {
+        if (loaded) return
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            preloadAsync(context)
+            return
+        }
+        loadBlocking(context)
+    }
+
+    @Synchronized
+    private fun loadBlocking(context: Context) {
         if (loaded) return
         try {
             runBlocking {

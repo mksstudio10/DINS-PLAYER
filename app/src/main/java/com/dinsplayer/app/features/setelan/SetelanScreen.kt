@@ -65,11 +65,24 @@ import com.dinsplayer.app.core.i18n.AppLanguage
 import com.dinsplayer.app.core.i18n.AppLocaleState
 import com.dinsplayer.app.core.i18n.S
 import com.dinsplayer.app.core.player.Media3Manager
+import com.dinsplayer.app.core.schedule.PowerScheduleConfig
+import com.dinsplayer.app.core.schedule.ScheduleMode
+import com.dinsplayer.app.core.schedule.ScheduleType
+import com.dinsplayer.app.core.schedule.SleepOffAction
+import com.dinsplayer.app.core.schedule.SleepScheduleManager
+import com.dinsplayer.app.core.schedule.formatDateDmy
+import com.dinsplayer.app.core.schedule.formatRemainingMillis
+import com.dinsplayer.app.core.schedule.formatTimeHm
 import com.dinsplayer.app.data.KEY_APP_LANGUAGE
 import com.dinsplayer.app.data.KEY_AUDIO_SYNC
 import com.dinsplayer.app.data.KEY_BUFFER_SIZE
 import com.dinsplayer.app.data.KEY_EPG_URLS
 import com.dinsplayer.app.data.KEY_HW_DECODING
+import com.dinsplayer.app.data.KEY_INITIAL_SETUP_DONE
+import com.dinsplayer.app.data.KEY_SCHEDULE_OFF_RAW
+import com.dinsplayer.app.data.KEY_SCHEDULE_ON_RAW
+import com.dinsplayer.app.data.KEY_SEEN_TUTORIAL_TABS
+import com.dinsplayer.app.data.KEY_SLEEP_OFF_ACTION
 import com.dinsplayer.app.data.KEY_THEME_CUSTOM_ARGB
 import com.dinsplayer.app.data.KEY_THEME_PRESET
 import com.dinsplayer.app.data.KEY_WALLPAPER_CUSTOM_REV
@@ -141,11 +154,13 @@ fun SetelanScreen(
         }
     }
 
-    val bufferLabels = listOf(
-        S.fmtBufferSeconds(16),
-        S.fmtBufferSeconds(32),
-        S.fmtBufferSeconds(64),
-    )
+    val bufferLabels = remember(S) {
+        listOf(
+            S.fmtBufferSeconds(16),
+            S.fmtBufferSeconds(32),
+            S.fmtBufferSeconds(64),
+        )
+    }
     val currentLanguage = remember(prefs?.get(KEY_APP_LANGUAGE)) {
         AppLanguage.fromCode(prefs?.get(KEY_APP_LANGUAGE))
     }
@@ -153,6 +168,20 @@ fun SetelanScreen(
     var showEpgDialog by remember { mutableStateOf(false) }
     var showTosDialog by remember { mutableStateOf(false) }
     var showCustomThemeDialog by remember { mutableStateOf(false) }
+    var showSleepDialog by remember { mutableStateOf(false) }
+    var showScheduleDialog by remember { mutableStateOf(false) }
+
+    val sleepEndEpochMs by SleepScheduleManager.sleepEndEpochMs.collectAsState()
+    var audioSyncDraft by remember(audioSync) { mutableFloatStateOf(audioSync) }
+    val sleepOffAction = remember(prefs?.get(KEY_SLEEP_OFF_ACTION)) {
+        SleepOffAction.fromKey(prefs?.get(KEY_SLEEP_OFF_ACTION))
+    }
+    val scheduleOnConfig = remember(prefs?.get(KEY_SCHEDULE_ON_RAW)) {
+        PowerScheduleConfig.deserialize(prefs?.get(KEY_SCHEDULE_ON_RAW), defaultHour = 7, defaultMinute = 0)
+    }
+    val scheduleOffConfig = remember(prefs?.get(KEY_SCHEDULE_OFF_RAW)) {
+        PowerScheduleConfig.deserialize(prefs?.get(KEY_SCHEDULE_OFF_RAW), defaultHour = 23, defaultMinute = 0)
+    }
 
     val appVersion = remember(context) {
         try {
@@ -234,8 +263,10 @@ fun SetelanScreen(
                     stepDelta = 1f,
                     onValueChange = { v ->
                         val intVal = v.toInt().coerceIn(0, 2)
-                        PlayerSettings.updateBuffer(intVal)
-                        scope.launch { ds.edit { it[KEY_BUFFER_SIZE] = intVal } }
+                        if (intVal != bufferSize) {
+                            PlayerSettings.updateBuffer(intVal)
+                            scope.launch { ds.edit { it[KEY_BUFFER_SIZE] = intVal } }
+                        }
                     }
                 )
 
@@ -249,21 +280,73 @@ fun SetelanScreen(
                     icon = Icons.AutoMirrored.Filled.VolumeUp,
                     title = S.audioSyncTitle,
                     subtitle = S.audioSyncSub,
-                    valueText = if (audioSync == 0f) S.normal else "${audioSync.toInt()} ms",
-                    sliderValue = audioSync,
+                    valueText = if (audioSyncDraft == 0f) S.normal else "${audioSyncDraft.toInt()} ms",
+                    sliderValue = audioSyncDraft,
                     valueRange = -500f..500f,
                     steps = 0,
                     stepDelta = 25f,
-                    showReset = audioSync != 0f,
+                    showReset = audioSyncDraft != 0f,
                     onReset = {
-                        scope.launch { ds.edit { it[KEY_AUDIO_SYNC] = 0f } }
+                        audioSyncDraft = 0f
+                        PlayerSettings.updateAudioSync(0L)
                         Media3Manager.setAudioSyncMs(0L)
+                        scope.launch { ds.edit { it[KEY_AUDIO_SYNC] = 0f } }
                     },
                     onValueChange = { v ->
                         val snapped = kotlin.math.round(v / 25f) * 25f
-                        scope.launch { ds.edit { it[KEY_AUDIO_SYNC] = snapped } }
+                        audioSyncDraft = snapped
+                        PlayerSettings.updateAudioSync(snapped.toLong())
                         Media3Manager.setAudioSyncMs(snapped.toLong())
+                    },
+                    onValueChangeFinished = {
+                        val persisted = audioSyncDraft
+                        scope.launch { ds.edit { it[KEY_AUDIO_SYNC] = persisted } }
+                    },
+                )
+            }
+
+            // Group 1b: Mode Sleep & Jadwal Hidup/Mati
+            val schedStrings = S.sleepSchedule
+            SettingsGroup(title = schedStrings.groupSleepSchedule) {
+                SleepModeSettingRow(
+                    sleepEndEpochMs = sleepEndEpochMs,
+                    onClick = { showSleepDialog = true },
+                )
+
+                HorizontalDivider(
+                    color = DividerColor,
+                    thickness = 0.8.dp,
+                    modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+                )
+
+                val scheduleSummary = remember(scheduleOnConfig, scheduleOffConfig, schedStrings) {
+                    val parts = buildList {
+                        if (scheduleOnConfig.enabled) {
+                            val label = if (scheduleOnConfig.mode == ScheduleMode.SPECIFIC_DATE) {
+                                "${formatDateDmy(scheduleOnConfig.year, scheduleOnConfig.month, scheduleOnConfig.dayOfMonth)} ${formatTimeHm(scheduleOnConfig.hour, scheduleOnConfig.minute)}"
+                            } else {
+                                formatTimeHm(scheduleOnConfig.hour, scheduleOnConfig.minute)
+                            }
+                            add(schedStrings.fmtScheduleSummaryOn(label))
+                        }
+                        if (scheduleOffConfig.enabled) {
+                            val label = if (scheduleOffConfig.mode == ScheduleMode.SPECIFIC_DATE) {
+                                "${formatDateDmy(scheduleOffConfig.year, scheduleOffConfig.month, scheduleOffConfig.dayOfMonth)} ${formatTimeHm(scheduleOffConfig.hour, scheduleOffConfig.minute)}"
+                            } else {
+                                formatTimeHm(scheduleOffConfig.hour, scheduleOffConfig.minute)
+                            }
+                            add(schedStrings.fmtScheduleSummaryOff(label))
+                        }
                     }
+                    if (parts.isEmpty()) schedStrings.powerScheduleNoneSub else parts.joinToString("  |  ")
+                }
+
+                SettingClickableRow(
+                    icon = Icons.Filled.Schedule,
+                    title = schedStrings.powerScheduleTitle,
+                    subtitle = scheduleSummary,
+                    trailingText = schedStrings.sleepActionSet,
+                    onClick = { showScheduleDialog = true }
                 )
             }
 
@@ -291,7 +374,6 @@ fun SetelanScreen(
                     selectedPresetKey = themePresetKey,
                     customArgb = customThemeArgb,
                     onSelectPreset = { preset ->
-                        AppThemeState.tokens = resolveThemeTokens(preset.key, customThemeArgb)
                         scope.launch {
                             ds.edit { it[KEY_THEME_PRESET] = preset.key }
                         }
@@ -429,6 +511,32 @@ fun SetelanScreen(
                 )
 
                 SettingClickableRow(
+                    icon = Icons.AutoMirrored.Filled.HelpOutline,
+                    title = S.replayGuideTitle,
+                    subtitle = S.replayGuideSub,
+                    trailingText = S.replayAction,
+                    onClick = {
+                        scope.launch {
+                            ds.edit {
+                                it[KEY_INITIAL_SETUP_DONE] = false
+                                it[KEY_SEEN_TUTORIAL_TABS] = emptySet()
+                            }
+                            android.widget.Toast.makeText(
+                                context,
+                                S.replayGuideDoneToast,
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                )
+
+                HorizontalDivider(
+                    color = DividerColor,
+                    thickness = 0.8.dp,
+                    modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+                )
+
+                SettingClickableRow(
                     icon = Icons.Filled.Policy,
                     title = S.tosTitle,
                     subtitle = S.tosSub,
@@ -489,7 +597,6 @@ fun SetelanScreen(
             selectedLanguage = currentLanguage,
             onDismiss = { showLanguageDialog = false },
             onSelectLanguage = { chosen ->
-                AppLocaleState.currentLanguage = chosen
                 scope.launch { ds.edit { it[KEY_APP_LANGUAGE] = chosen.code } }
                 showLanguageDialog = false
             }
@@ -526,7 +633,6 @@ fun SetelanScreen(
             initialArgb = seedArgb,
             onDismiss = { showCustomThemeDialog = false },
             onResetDefault = {
-                AppThemeState.tokens = resolveThemeTokens(ThemePreset.BLUE.key, ThemePreset.BLUE.argb)
                 scope.launch {
                     ds.edit {
                         it[KEY_THEME_PRESET] = ThemePreset.BLUE.key
@@ -535,7 +641,6 @@ fun SetelanScreen(
                 showCustomThemeDialog = false
             },
             onApply = { chosenArgb ->
-                AppThemeState.tokens = resolveThemeTokens(ThemePreset.CUSTOM_KEY, chosenArgb)
                 scope.launch {
                     ds.edit {
                         it[KEY_THEME_PRESET] = ThemePreset.CUSTOM_KEY
@@ -544,6 +649,68 @@ fun SetelanScreen(
                 }
                 showCustomThemeDialog = false
             }
+        )
+    }
+
+    if (showSleepDialog) {
+        SleepTimerDialog(
+            sleepEndEpochMs = sleepEndEpochMs,
+            currentOffAction = sleepOffAction,
+            onStartTimer = { mins ->
+                scope.launch {
+                    SleepScheduleManager.startSleepTimer(context, mins)
+                    android.widget.Toast.makeText(
+                        context,
+                        S.sleepSchedule.sleepStartedToast,
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+            onExtend15m = {
+                scope.launch {
+                    SleepScheduleManager.extendSleepTimer(context, 15)
+                }
+            },
+            onCancelTimer = {
+                scope.launch {
+                    SleepScheduleManager.cancelSleepTimer(context)
+                    android.widget.Toast.makeText(
+                        context,
+                        S.sleepSchedule.sleepCanceledToast,
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+            onSelectOffAction = { action ->
+                scope.launch { SleepScheduleManager.setSleepOffAction(context, action) }
+            },
+            onDismiss = { showSleepDialog = false },
+        )
+    }
+
+    if (showScheduleDialog) {
+        PowerScheduleDialog(
+            initialOnConfig = scheduleOnConfig,
+            initialOffConfig = scheduleOffConfig,
+            initialOffAction = sleepOffAction,
+            onSaveAll = { onCfg, offCfg, offAct ->
+                scope.launch {
+                    SleepScheduleManager.setSleepOffAction(context, offAct)
+                    SleepScheduleManager.saveSchedule(context, ScheduleType.POWER_ON, onCfg)
+                    SleepScheduleManager.saveSchedule(context, ScheduleType.POWER_OFF, offCfg)
+                    val toastMsg = if (onCfg.enabled || offCfg.enabled) {
+                        S.sleepSchedule.scheduleSavedToast
+                    } else {
+                        S.sleepSchedule.scheduleDisabledToast
+                    }
+                    android.widget.Toast.makeText(
+                        context,
+                        toastMsg,
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+            onDismiss = { showScheduleDialog = false },
         )
     }
 }
@@ -716,6 +883,37 @@ private fun SettingSwitchRow(
     }
 }
 
+@Composable
+private fun SleepModeSettingRow(
+    sleepEndEpochMs: Long,
+    onClick: () -> Unit,
+) {
+    // Isolate the 1-second sleep countdown in this row so SetelanScreen's other groups stay static.
+    var sleepNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(sleepEndEpochMs) {
+        sleepNowMs = System.currentTimeMillis()
+        while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true &&
+            sleepEndEpochMs > sleepNowMs
+        ) {
+            kotlinx.coroutines.delay(1000L)
+            sleepNowMs = System.currentTimeMillis()
+        }
+    }
+    val schedStrings = S.sleepSchedule
+    val isSleepActive = sleepEndEpochMs > sleepNowMs
+    SettingClickableRow(
+        icon = Icons.Filled.Bedtime,
+        title = schedStrings.sleepModeTitle,
+        subtitle = if (isSleepActive) {
+            schedStrings.fmtSleepRemaining(formatRemainingMillis(sleepEndEpochMs - sleepNowMs))
+        } else {
+            schedStrings.sleepModeOffSub
+        },
+        trailingText = if (isSleepActive) S.change else schedStrings.sleepActionSet,
+        onClick = onClick,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingSliderRow(
@@ -730,6 +928,7 @@ private fun SettingSliderRow(
     showReset: Boolean = false,
     onReset: (() -> Unit)? = null,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -749,6 +948,7 @@ private fun SettingSliderRow(
                             if (sliderValue > valueRange.start) {
                                 val nextVal = (sliderValue - stepDelta).coerceIn(valueRange.start, valueRange.endInclusive)
                                 onValueChange(nextVal)
+                                onValueChangeFinished?.invoke()
                                 true
                             } else {
                                 false
@@ -758,6 +958,7 @@ private fun SettingSliderRow(
                             if (sliderValue < valueRange.endInclusive) {
                                 val nextVal = (sliderValue + stepDelta).coerceIn(valueRange.start, valueRange.endInclusive)
                                 onValueChange(nextVal)
+                                onValueChangeFinished?.invoke()
                                 true
                             } else {
                                 true
@@ -773,6 +974,7 @@ private fun SettingSliderRow(
                                     (sliderValue + stepDelta).coerceIn(valueRange.start, valueRange.endInclusive)
                                 }
                                 onValueChange(nextVal)
+                                onValueChangeFinished?.invoke()
                             }
                             true
                         }
@@ -868,6 +1070,7 @@ private fun SettingSliderRow(
         Slider(
             value = sliderValue,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             valueRange = valueRange,
             steps = steps,
             thumb = {
@@ -1014,7 +1217,7 @@ private fun EpgManagementDialog(
     val isCheckingAny = remember(editableUrls, urlStatuses) {
         editableUrls.any { urlStatuses[it.trim()] is EpgUrlStatus.Checking }
     }
-    val summaryText = remember(editableUrls, urlStatuses) {
+    val summaryText = remember(editableUrls, urlStatuses, S) {
         EpgUrlValidator.summarizeEpgStatuses(editableUrls, urlStatuses)
     }
 

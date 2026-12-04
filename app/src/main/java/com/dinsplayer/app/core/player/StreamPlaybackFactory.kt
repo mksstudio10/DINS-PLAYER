@@ -37,6 +37,10 @@ internal data class BufferDurationsMs(
 @androidx.media3.common.util.UnstableApi
 object StreamPlaybackFactory {
 
+    private val MANIFEST_URL_REGEX = Regex("""https?://[^\s"']+\.(mpd|m3u8)[^\s"']*""")
+    private val AKAMAI_EXP_REGEX = Regex("hdntl=exp=(\\d+)")
+    private val WIDEVINE_L1_REGEX = Regex("""\bL1\b""")
+
     internal fun sanitizeBufferDurations(
         minBufferMs: Int,
         maxBufferMs: Int,
@@ -129,6 +133,7 @@ object StreamPlaybackFactory {
         minBufferMs: Int = (maxBufferMs / 3).coerceAtLeast(5_000),
         bufferForPlaybackMs: Int = 2_500,
         bufferForPlaybackAfterRebufferMs: Int = 5_000,
+        backBufferMs: Int = 10_000,
     ): androidx.media3.exoplayer.DefaultLoadControl {
         val durations = sanitizeBufferDurations(
             minBufferMs = minBufferMs,
@@ -145,7 +150,7 @@ object StreamPlaybackFactory {
             )
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(10_000, true)
+            .setBackBuffer(backBufferMs, backBufferMs > 0)
             .build()
     }
 
@@ -239,10 +244,15 @@ object StreamPlaybackFactory {
             put("User-Agent", finalUa)
             // A "User-Agent:" line in custom headers wins, but replaces ours instead of
             // adding a second differently-cased key.
-            headers.forEach { (k, v) ->
-                if (k.equals("User-Agent", ignoreCase = true)) {
-                    if (v.isNotBlank()) put("User-Agent", v.filter { !it.isISOControl() }.trim())
-                } else put(k, v)
+            headers.forEach { (rawKey, rawVal) ->
+                val cleanKey = rawKey.filter { !it.isISOControl() }.trim()
+                val cleanVal = rawVal.filter { !it.isISOControl() }.trim()
+                if (cleanKey.isBlank()) return@forEach
+                if (cleanKey.equals("User-Agent", ignoreCase = true)) {
+                    if (cleanVal.isNotBlank()) put("User-Agent", cleanVal)
+                } else {
+                    put(cleanKey, cleanVal)
+                }
             }
             val lowerUrl = resolvedUrl.lowercase()
             if (lowerUrl.contains("vidio") || lowerUrl.contains("akamaized.net")) {
@@ -348,7 +358,15 @@ object StreamPlaybackFactory {
             )
 
         val isClearKey = finalDrmLicense != null && (finalDrmScheme == null || finalDrmScheme.equals("clearkey", ignoreCase = true))
-        val activeDrmManager = if (isClearKey) buildClearKeyDrmSessionManager(finalDrmLicense!!) else null
+        val isHttpClearKey = finalDrmLicense?.let {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } == true
+        // HTTP ClearKey URIs are handled (and cached) by drmProvider; only inline ClearKey bypasses it.
+        val activeDrmManager = if (isClearKey && !isHttpClearKey) {
+            buildClearKeyDrmSessionManager(finalDrmLicense!!)
+        } else {
+            null
+        }
 
         val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(context, extractorsFactory)
             .setDataSourceFactory(wrappedDataSourceFactory)
@@ -403,9 +421,13 @@ object StreamPlaybackFactory {
                 val location = response.header("Location")
 
                 if (code in 300..399 && location != null) {
-                    val resolvedUrl = if (location.startsWith("http")) location else {
-                        val base = Uri.parse(url)
-                        base.buildUpon().path(location).build().toString()
+                    val resolvedUrl = if (location.startsWith("http://", ignoreCase = true) ||
+                        location.startsWith("https://", ignoreCase = true)
+                    ) {
+                        location
+                    } else {
+                        runCatching { java.net.URI(url).resolve(location).toString() }
+                            .getOrElse { location }
                     }
                     Triple(resolvedUrl, null, null)
                 } else if (code in 200..299) {
@@ -427,7 +449,7 @@ object StreamPlaybackFactory {
                     } catch (_: Exception) {}
 
                     if (found == null) {
-                        found = Regex("""https?://[^\s"']+\.(mpd|m3u8)[^\s"']*""").find(bodyStr)?.value
+                        found = MANIFEST_URL_REGEX.find(bodyStr)?.value
                     }
                     if (found != null) Triple(found, null, null) else Triple(url, null, null)
                 } else {
@@ -455,7 +477,7 @@ object StreamPlaybackFactory {
         val isAkamaiTokenExpired = (httpCode == 403 || httpCode == 404) &&
             failedUrl.contains("hdntl=exp=", ignoreCase = true) &&
             run {
-                val expMatch = Regex("hdntl=exp=(\\d+)").find(failedUrl)
+                val expMatch = AKAMAI_EXP_REGEX.find(failedUrl)
                 val expUnix = expMatch?.groupValues?.getOrNull(1)?.toLongOrNull()
                 expUnix != null && expUnix < System.currentTimeMillis() / 1000L
             }
@@ -465,7 +487,7 @@ object StreamPlaybackFactory {
             cause.contains("INSUFFICIENT_SECURITY", ignoreCase = true) ||
             cause.contains("SECURITY_LEVEL", ignoreCase = true) ||
             cause.contains("secure decoder", ignoreCase = true) ||
-            Regex("""\bL1\b""").containsMatchIn(cause)
+            WIDEVINE_L1_REGEX.containsMatchIn(cause)
         )
         val isWidevineProvisioning = error.errorCode == PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED
         val isDrmLicenseFailed = error.errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED
@@ -553,7 +575,7 @@ object StreamPlaybackFactory {
         var jsonStr: String? = null
         if (uri.startsWith("data:application/json,")) {
             jsonStr = try {
-                java.net.URLDecoder.decode(uri.substring("data:application/json,".length), "UTF-8")
+                Uri.decode(uri.substring("data:application/json,".length))
             } catch (_: Exception) { null }
         } else if (uri.startsWith("data:application/json;base64,")) {
             jsonStr = try {

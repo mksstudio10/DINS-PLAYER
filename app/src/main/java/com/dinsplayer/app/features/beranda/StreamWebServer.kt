@@ -32,6 +32,7 @@ import com.dinsplayer.app.data.models.StreamTestForm
 import com.dinsplayer.app.data.models.UserAgentOption
 import com.dinsplayer.app.features.playlist.QrCodeCanvas
 import com.dinsplayer.app.ui.theme.*
+import com.dinsplayer.app.core.network.LocalHttpIo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,10 +40,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -64,30 +64,42 @@ fun WebServerStreamDialog(
     var serverError by remember { mutableStateOf<String?>(null) }
     var lastSubmittedUrl by remember { mutableStateOf<String?>(null) }
 
-    val latestForm by rememberUpdatedState(currentForm)
+    val formSnapshotRef = remember { java.util.concurrent.atomic.AtomicReference(currentForm) }
+    SideEffect { formSnapshotRef.set(currentForm) }
     val latestOnApply by rememberUpdatedState(onApplyForm)
     val latestOnDismiss by rememberUpdatedState(onDismiss)
 
-    DisposableEffect(Unit) {
-        val server = LocalStreamHttpServer(
-            getCurrentForm = { latestForm },
+    val server = remember {
+        LocalStreamHttpServer(
+            getCurrentForm = { formSnapshotRef.get() },
             onStreamSubmitted = { newForm, playNow ->
                 lastSubmittedUrl = newForm.url
-                latestOnApply(newForm, playNow)
                 if (playNow) {
                     latestOnDismiss()
+                    latestOnApply(newForm, true)
+                } else {
+                    latestOnApply(newForm, false)
                 }
             }
         )
-        runCatching {
-            server.start()
-            serverUrl = server.getServerUrl()
+    }
+
+    LaunchedEffect(server) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                server.start()
+                server.getServerUrl()
+            }
+        }.onSuccess { url ->
+            serverUrl = url
         }.onFailure { err ->
             serverError = err.message ?: "Gagal memulai web server lokal"
         }
+    }
 
+    DisposableEffect(server) {
         onDispose {
-            server.stop()
+            CoroutineScope(Dispatchers.IO).launch { server.stop() }
         }
     }
 
@@ -296,6 +308,8 @@ internal class LocalStreamHttpServer(
 ) {
     private var serverSocket: ServerSocket? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectionLimiter = kotlinx.coroutines.sync.Semaphore(4)
+    private val sessionToken = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
     var port: Int = 8086
         private set
 
@@ -321,7 +335,18 @@ internal class LocalStreamHttpServer(
                 } catch (_: Exception) {
                     break
                 }
-                launch { handleClient(client) }
+                launch {
+                    // An unhandled exception in a child launch reaches the thread handler and
+                    // kills the app; a dropped or slow client must only close its own socket.
+                    try {
+                        connectionLimiter.withPermit { handleClient(client) }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        runCatching { client.close() }
+                        throw e
+                    } catch (e: Throwable) {
+                        runCatching { client.close() }
+                    }
+                }
             }
         }
     }
@@ -333,62 +358,34 @@ internal class LocalStreamHttpServer(
     }
 
     fun getServerUrl(): String {
-        val ip = findLocalIpv4Address() ?: "127.0.0.1"
+        val ip = LocalHttpIo.findLocalIpv4Address() ?: "127.0.0.1"
         return "http://$ip:$port"
-    }
-
-    private fun findLocalIpv4Address(): String? {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            val candidates = mutableListOf<Pair<Int, String>>()
-            for (nif in interfaces) {
-                if (!nif.isUp || nif.isLoopback) continue
-                val name = nif.name.lowercase()
-                for (addr in nif.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        val priority = when {
-                            name.startsWith("wlan") || name.startsWith("eth") -> 1
-                            ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.") -> 2
-                            else -> 3
-                        }
-                        candidates.add(priority to ip)
-                    }
-                }
-            }
-            candidates.minByOrNull { it.first }?.second
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private suspend fun handleClient(socket: Socket) {
         socket.use { client ->
             client.soTimeout = 15_000
-            val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+            val input = java.io.BufferedInputStream(client.getInputStream())
             val out = client.getOutputStream()
 
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(" ")
-            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
-            val path = parts.getOrNull(1) ?: "/"
-
-            var contentLength = 0
-            while (true) {
-                val header = reader.readLine()
-                if (header.isNullOrEmpty()) break
-                if (header.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = header.substringAfter(":").trim().toIntOrNull() ?: 0
-                }
-            }
+            val head = LocalHttpIo.readHead(input) ?: return
+            val method = head.method
+            val path = head.path
+            val contentLength = head.contentLength
 
             if (method == "GET" && (path == "/" || path.startsWith("/?"))) {
-                val htmlBytes = STREAM_WEB_FORM_HTML.toByteArray(Charsets.UTF_8)
+                val htmlBytes = STREAM_WEB_FORM_HTML
+                    .replace("__SESSION_TOKEN__", sessionToken)
+                    .toByteArray(Charsets.UTF_8)
                 sendResponse(out, 200, "text/html; charset=utf-8", htmlBytes)
                 return
             }
 
             if (method == "GET" && path == "/api/state") {
+                if (head.sessionToken != sessionToken) {
+                    sendJson(out, 403, false, "Sesi tidak valid. Muat ulang halaman.")
+                    return
+                }
                 val f = getCurrentForm()
                 val json = JSONObject().apply {
                     put("url", f.url)
@@ -406,18 +403,15 @@ internal class LocalStreamHttpServer(
             }
 
             if (method == "POST" && path == "/api/stream") {
+                if (head.sessionToken != sessionToken) {
+                    sendJson(out, 403, false, "Sesi tidak valid. Muat ulang halaman.")
+                    return
+                }
                 if (contentLength <= 0 || contentLength > 1 * 1024 * 1024) {
                     sendJson(out, 400, false, "Ukuran data tidak valid")
                     return
                 }
-                val bodyChars = CharArray(contentLength)
-                var totalRead = 0
-                while (totalRead < contentLength) {
-                    val r = reader.read(bodyChars, totalRead, contentLength - totalRead)
-                    if (r == -1) break
-                    totalRead += r
-                }
-                val bodyStr = String(bodyChars, 0, totalRead)
+                val bodyStr = LocalHttpIo.readBody(input, contentLength)
                 handleStreamPost(out, bodyStr)
                 return
             }
@@ -488,6 +482,7 @@ internal class LocalStreamHttpServer(
         val statusText = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
+            403 -> "Forbidden"
             404 -> "Not Found"
             else -> "Internal Server Error"
         }
@@ -713,6 +708,8 @@ private const val STREAM_WEB_FORM_HTML = """<!DOCTYPE html>
     }
   }
 
+  var SESSION_TOKEN = '__SESSION_TOKEN__';
+
   function showMsg(text, isOk) {
     var box = document.getElementById('statusMsg');
     box.className = isOk ? 'msg success' : 'msg error';
@@ -740,7 +737,7 @@ private const val STREAM_WEB_FORM_HTML = """<!DOCTYPE html>
 
     fetch('/api/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': SESSION_TOKEN },
       body: JSON.stringify(payload)
     })
     .then(function(r) { return r.json(); })
@@ -753,7 +750,7 @@ private const val STREAM_WEB_FORM_HTML = """<!DOCTYPE html>
   }
 
   // Muat state form dari aplikasi saat halaman dibuka
-  fetch('/api/state')
+  fetch('/api/state', { headers: { 'X-Session-Token': SESSION_TOKEN } })
     .then(function(r) { return r.json(); })
     .then(function(s) {
       if (s.url) document.getElementById('url').value = s.url;

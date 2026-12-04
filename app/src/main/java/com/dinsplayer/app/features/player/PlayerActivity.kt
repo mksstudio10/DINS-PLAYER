@@ -29,6 +29,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstances++
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
@@ -99,5 +100,19 @@ class PlayerActivity : AppCompatActivity() {
         } catch (e: Exception) {
             e.printStackTrace()
         }
+    }
+
+    override fun onDestroy() {
+        activeInstances = (activeInstances - 1).coerceAtLeast(0)
+        if (isFinishing && !com.dinsplayer.app.core.player.PlayerService.isRunning) {
+            Media3Manager.stop()
+        }
+        super.onDestroy()
+    }
+
+    companion object {
+        private var activeInstances = 0
+
+        fun hasActiveInstance(): Boolean = activeInstances > 0
     }
 }

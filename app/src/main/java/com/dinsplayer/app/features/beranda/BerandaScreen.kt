@@ -88,7 +88,6 @@ fun BerandaScreen(
     val context = LocalContext.current
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var form by remember { mutableStateOf(StreamTestForm()) }
-    var showPlayer by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var showWebServerDialog by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
@@ -147,7 +146,9 @@ fun BerandaScreen(
             detectedScheme = if (targetForm.url.lowercase().contains(".mpd")) "WIDEVINE" else "CLEARKEY"
         }
 
-        StreamHistoryManager.saveHistoryItem(context, targetForm)
+        coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            StreamHistoryManager.saveHistoryItem(context.applicationContext, targetForm)
+        }
 
         val autoManifestType = if (targetForm.url.lowercase().contains(".mpd")) "mpd" else if (targetForm.url.lowercase().contains(".m3u8")) "hls" else null
 
@@ -160,7 +161,6 @@ fun BerandaScreen(
             manifestType = autoManifestType
         )
         Media3Manager.launchPlayer(context)
-        showPlayer = true
     }
 
     // Pulihkan fokus remote D-pad otomatis ke tombol Putar Stream saat kembali dari PlayerActivity
@@ -218,7 +218,7 @@ fun BerandaScreen(
                     onFormChange = { form = it },
                     onPaste = {
                         val clip = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val text = clip.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+                        val text = clip.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString() ?: ""
                         if (text.isNotBlank()) {
                             form = form.copy(url = text.trim())
                             Toast.makeText(context, "URL ditempel", Toast.LENGTH_SHORT).show()
@@ -463,13 +463,12 @@ private fun StreamFormContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color.White.copy(alpha = if (isAdvancedFocused) 0.16f else 0.08f))
+                .background(Color.White.copy(alpha = if (isAdvancedFocused) 0.22f else 0.08f))
                 .border(
-                    width = if (isAdvancedFocused) 2.dp else 1.dp,
-                    color = if (isAdvancedFocused) Color.White.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.15f),
+                    width = if (isAdvancedFocused) 2.5.dp else 1.dp,
+                    color = if (isAdvancedFocused) Color.White else Color.White.copy(alpha = 0.15f),
                     shape = RoundedCornerShape(12.dp)
                 )
-                .tvFocusRing(RoundedCornerShape(12.dp))
                 .onFocusChanged { isAdvancedFocused = it.isFocused || it.hasFocus }
                 .clickable { advancedExpanded = !advancedExpanded }
                 .padding(horizontal = 16.dp, vertical = 13.dp),
@@ -480,18 +479,22 @@ private fun StreamFormContent(
                 Icon(
                     imageVector = Icons.Filled.Tune,
                     contentDescription = null,
-                    tint = TextSecondary,
+                    tint = if (isAdvancedFocused) Color.White else TextSecondary,
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
                     com.dinsplayer.app.core.i18n.S.advancedOptions,
-                    style = TextStyle(color = TextSecondary, fontSize = 14.sp)
+                    style = TextStyle(
+                        color = if (isAdvancedFocused) Color.White else TextSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = if (isAdvancedFocused) FontWeight.SemiBold else FontWeight.Normal,
+                    )
                 )
             }
             Icon(
                 imageVector = if (advancedExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
                 contentDescription = null,
-                tint = TextSecondary,
+                tint = if (isAdvancedFocused) Color.White else TextSecondary,
                 modifier = Modifier.size(18.dp)
             )
         }
@@ -573,7 +576,6 @@ private fun StreamFormContent(
                     color = if (isWebBtnFocused) Color.White else AccentBlue.copy(alpha = 0.45f),
                     shape = RoundedCornerShape(12.dp)
                 )
-                .tvFocusRing(RoundedCornerShape(12.dp))
                 .onFocusChanged { isWebBtnFocused = it.isFocused || it.hasFocus }
                 .clickable { onOpenWebServer() }
                 .padding(horizontal = 16.dp, vertical = 13.dp),
@@ -759,15 +761,24 @@ private fun PillCustomHeadersAccordion(
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
+    var isHeaderFocused by remember { mutableStateOf(false) }
+
     Column {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color.White.copy(alpha = 0.12f))
-                .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(14.dp))
-                .tvFocusRing(RoundedCornerShape(14.dp))
+                .background(
+                    if (isHeaderFocused) Color.White.copy(alpha = 0.24f)
+                    else Color.White.copy(alpha = 0.12f)
+                )
+                .border(
+                    width = if (isHeaderFocused) 3.dp else 1.dp,
+                    color = if (isHeaderFocused) Color.White else Color.White.copy(alpha = 0.20f),
+                    shape = RoundedCornerShape(14.dp)
+                )
+                .onFocusChanged { isHeaderFocused = it.isFocused || it.hasFocus }
                 .clickable { onToggle() }
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -775,12 +786,20 @@ private fun PillCustomHeadersAccordion(
         ) {
             Text(
                 text = "Custom Headers",
-                style = TextStyle(color = TextSecondary, fontSize = 14.sp)
+                style = TextStyle(
+                    color = when {
+                        isHeaderFocused -> Color.White
+                        value.isNotBlank() -> ElectricBlue
+                        else -> TextSecondary
+                    },
+                    fontSize = 14.sp,
+                    fontWeight = if (isHeaderFocused) FontWeight.SemiBold else FontWeight.Normal,
+                )
             )
             Icon(
                 imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
                 contentDescription = null,
-                tint = TextSecondary
+                tint = if (isHeaderFocused) Color.White else TextSecondary
             )
         }
 
@@ -789,36 +808,48 @@ private fun PillCustomHeadersAccordion(
             enter = expandVertically(),
             exit = shrinkVertically()
         ) {
-            DpadTextInputGuard { _, readOnly, interactionSource, guardModifier, _ ->
-                OutlinedTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    readOnly = readOnly,
-                    interactionSource = interactionSource,
+            var isFieldFocused by remember { mutableStateOf(false) }
+            DpadTextInputGuard { isEditing, readOnly, interactionSource, guardModifier, _ ->
+                val isFieldActive = isFieldFocused || isEditing
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp)
-                        .height(96.dp)
-                        .tvFocusRing(RoundedCornerShape(12.dp))
-                        .then(guardModifier),
-                    placeholder = {
-                        Text(
-                            text = "User-Agent: Custom\nAuthorization: Bearer token",
-                            style = TextStyle(color = TextMuted, fontSize = 12.sp)
+                        .border(
+                            width = if (isFieldActive) 3.dp else 0.dp,
+                            color = if (isFieldActive) Color.White else Color.Transparent,
+                            shape = RoundedCornerShape(12.dp)
                         )
-                    },
-                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = ElectricBlue,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
-                        cursorColor = ElectricBlue,
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        unfocusedContainerColor = Color.White.copy(alpha = 0.10f),
-                        focusedContainerColor = Color.White.copy(alpha = 0.14f),
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                )
+                ) {
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        readOnly = readOnly,
+                        interactionSource = interactionSource,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(96.dp)
+                            .onFocusChanged { isFieldFocused = it.isFocused || it.hasFocus }
+                            .then(guardModifier),
+                        placeholder = {
+                            Text(
+                                text = "User-Agent: Custom\nAuthorization: Bearer token",
+                                style = TextStyle(color = TextMuted, fontSize = 12.sp)
+                            )
+                        },
+                        textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.White,
+                            unfocusedBorderColor = if (isFieldActive) Color.White else Color.White.copy(alpha = 0.20f),
+                            cursorColor = ElectricBlue,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            unfocusedContainerColor = if (isFieldActive) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.10f),
+                            focusedContainerColor = Color.White.copy(alpha = 0.22f),
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
             }
         }
     }
@@ -834,42 +865,65 @@ private fun PillDropdown(
     onSelected: (Int) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var isAnchorFocused by remember { mutableStateOf(false) }
+    val selectedOptionFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(expanded, selectedIndex) {
+        if (expanded) {
+            delay(50L)
+            runCatching { selectedOptionFocusRequester.requestFocus() }
+        }
+    }
 
     ExposedDropdownMenuBox(
         expanded = expanded,
         onExpandedChange = { expanded = !expanded },
         modifier = modifier
     ) {
-        OutlinedTextField(
-            value = options.getOrElse(selectedIndex) { label },
-            onValueChange = {},
-            readOnly = true,
-            label = {
-                Text(
-                    text = label,
-                    style = TextStyle(color = TextMuted, fontSize = 11.sp)
-                )
-            },
-            trailingIcon = {
-                ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
-            },
-            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = ElectricBlue,
-                unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
-                focusedLabelColor = ElectricBlue,
-                unfocusedLabelColor = Color.White.copy(alpha = 0.45f),
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                unfocusedContainerColor = Color.White.copy(alpha = 0.10f),
-                focusedContainerColor = Color.White.copy(alpha = 0.14f),
-            ),
-            shape = RoundedCornerShape(12.dp),
+        Box(
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = 56.dp)
-        )
+                .border(
+                    width = if (isAnchorFocused) 3.dp else 0.dp,
+                    color = if (isAnchorFocused) Color.White else Color.Transparent,
+                    shape = RoundedCornerShape(12.dp)
+                )
+        ) {
+            OutlinedTextField(
+                value = options.getOrElse(selectedIndex) { label },
+                onValueChange = {},
+                readOnly = true,
+                label = {
+                    Text(
+                        text = label,
+                        style = TextStyle(
+                            color = if (isAnchorFocused) Color.White else TextMuted,
+                            fontSize = 11.sp
+                        )
+                    )
+                },
+                trailingIcon = {
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+                },
+                textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color.White,
+                    unfocusedBorderColor = if (isAnchorFocused) Color.White else Color.White.copy(alpha = 0.20f),
+                    focusedLabelColor = Color.White,
+                    unfocusedLabelColor = if (isAnchorFocused) Color.White else Color.White.copy(alpha = 0.45f),
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    unfocusedContainerColor = if (isAnchorFocused) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.10f),
+                    focusedContainerColor = Color.White.copy(alpha = 0.22f),
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 56.dp)
+                    .onFocusChanged { isAnchorFocused = it.isFocused || it.hasFocus }
+            )
+        }
 
         ExposedDropdownMenu(
             expanded = expanded,
@@ -877,11 +931,33 @@ private fun PillDropdown(
             modifier = Modifier.background(Color(0xFF112038))
         ) {
             options.forEachIndexed { i, opt ->
+                var isItemFocused by remember { mutableStateOf(false) }
+                val itemModifier = Modifier
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .defaultMinSize(minHeight = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isItemFocused) ElectricBlue.copy(alpha = 0.28f) else Color.Transparent)
+                    .border(
+                        width = if (isItemFocused) 2.5.dp else 0.dp,
+                        color = if (isItemFocused) Color.White else Color.Transparent,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .let { base ->
+                        if (i == selectedIndex) base.focusRequester(selectedOptionFocusRequester) else base
+                    }
+                    .onFocusChanged { isItemFocused = it.isFocused || it.hasFocus }
+
                 DropdownMenuItem(
+                    modifier = itemModifier,
                     text = {
                         Text(
                             text = opt,
-                            color = if (i == selectedIndex) ElectricBlue else Color.White
+                            color = when {
+                                isItemFocused -> Color.White
+                                i == selectedIndex -> ElectricBlue
+                                else -> Color.White
+                            },
+                            fontWeight = if (isItemFocused || i == selectedIndex) FontWeight.SemiBold else FontWeight.Normal,
                         )
                     },
                     onClick = {
@@ -931,27 +1007,52 @@ fun HistoryScreen(
     onItemPlay: (StreamTestForm) -> Unit
 ) {
     val context = LocalContext.current
-    var history by remember { mutableStateOf(StreamHistoryManager.getHistory(context)) }
+    val scope = rememberCoroutineScope()
+    var history by remember { mutableStateOf<List<StreamTestForm>>(emptyList()) }
     var itemToDelete by remember { mutableStateOf<StreamTestForm?>(null) }
+
+    LaunchedEffect(Unit) {
+        history = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            StreamHistoryManager.getHistory(context.applicationContext)
+        }
+    }
 
     if (itemToDelete != null) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { itemToDelete = null },
             title = { Text(com.dinsplayer.app.core.i18n.S.confirmDeleteTitle) },
-            text = { Text(com.dinsplayer.app.core.i18n.S.confirmDeleteTitle) },
+            text = {
+                Text(
+                    itemToDelete?.url.orEmpty(),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    itemToDelete?.let { 
-                        StreamHistoryManager.removeHistoryItem(context, it)
-                        history = StreamHistoryManager.getHistory(context)
-                    }
-                    itemToDelete = null
-                }) {
+                TextButton(
+                    onClick = {
+                        val target = itemToDelete
+                        itemToDelete = null
+                        if (target != null) {
+                            scope.launch {
+                                val updated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    StreamHistoryManager.removeHistoryItem(context.applicationContext, target)
+                                    StreamHistoryManager.getHistory(context.applicationContext)
+                                }
+                                history = updated
+                            }
+                        }
+                    },
+                    modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)),
+                ) {
                     Text(com.dinsplayer.app.core.i18n.S.delete, color = ColorError)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { itemToDelete = null }) {
+                TextButton(
+                    onClick = { itemToDelete = null },
+                    modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)),
+                ) {
                     Text(com.dinsplayer.app.core.i18n.S.cancel)
                 }
             },
@@ -1002,7 +1103,7 @@ fun HistoryScreen(
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(history) { form ->
+                    items(history, key = { it.url }) { form ->
                         HistoryItemView(
                             form = form,
                             onPlay = { onItemPlay(form) },

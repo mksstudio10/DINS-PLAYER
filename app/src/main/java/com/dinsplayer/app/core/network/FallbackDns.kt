@@ -22,11 +22,37 @@ import java.util.concurrent.TimeUnit
 object FallbackDns : Dns {
     private const val TAG = "FallbackDns"
 
-    // Cache memori agar tidak perlu me-resolve berulang kali
-    private val ipCache = ConcurrentHashMap<String, List<InetAddress>>()
+    // Cache memori agar tidak perlu me-resolve berulang kali. Entri kedaluwarsa agar IP CDN yang
+    // berganti tidak tertahan, dan ukurannya dibatasi agar tidak tumbuh selama sesi panjang.
+    private class CacheEntry(val ips: List<InetAddress>, val expiresAt: Long)
 
-    // Daftar hostname yang telah dialihkan ke Cloudflare DoH
-    private val cloudflareHosts = Collections.synchronizedSet(HashSet<String>())
+    private const val CACHE_TTL_MS = 5 * 60_000L
+    private const val CACHE_MAX_ENTRIES = 512
+    private const val DOH_COOLDOWN_MS = 10 * 60_000L
+
+    private val ipCache = ConcurrentHashMap<String, CacheEntry>()
+
+    // Hostname yang dialihkan ke Cloudflare DoH, beserta waktu penandaan. Penandaan berakhir
+    // setelah cooldown supaya DNS sistem dicoba lagi (jaringan/VPN bisa sudah berganti).
+    private val cloudflareHosts = ConcurrentHashMap<String, Long>()
+
+    private fun cachedIps(host: String): List<InetAddress>? {
+        val entry = ipCache[host] ?: return null
+        if (entry.expiresAt <= System.currentTimeMillis()) {
+            ipCache.remove(host, entry)
+            return null
+        }
+        return entry.ips
+    }
+
+    private fun putCache(host: String, ips: List<InetAddress>) {
+        if (ipCache.size >= CACHE_MAX_ENTRIES) {
+            val now = System.currentTimeMillis()
+            ipCache.entries.removeIf { it.value.expiresAt <= now }
+            if (ipCache.size >= CACHE_MAX_ENTRIES) ipCache.clear()
+        }
+        ipCache[host] = CacheEntry(ips, System.currentTimeMillis() + CACHE_TTL_MS)
+    }
 
     // Daftar IP sinkhole / Internet Positif / Nawala yang biasa disuntikkan ISP lokal
     private val SINKHOLE_IPS = setOf(
@@ -63,10 +89,17 @@ object FallbackDns : Dns {
             .build()
     }
 
-    fun isUsingCloudflare(host: String): Boolean = cloudflareHosts.contains(host)
+    fun isUsingCloudflare(host: String): Boolean {
+        val markedAt = cloudflareHosts[host] ?: return false
+        if (System.currentTimeMillis() - markedAt > DOH_COOLDOWN_MS) {
+            cloudflareHosts.remove(host, markedAt)
+            return false
+        }
+        return true
+    }
 
     fun markHostFailed(host: String) {
-        cloudflareHosts.add(host)
+        cloudflareHosts[host] = System.currentTimeMillis()
         ipCache.remove(host)
     }
 
@@ -88,13 +121,13 @@ object FallbackDns : Dns {
         }
 
         // Cek cache
-        ipCache[hostname]?.let { return it }
+        cachedIps(hostname)?.let { return it }
 
         // 1. Jika host ini sudah ditandai gagal dengan DNS sistem, gunakan Cloudflare DoH langsung
-        if (cloudflareHosts.contains(hostname)) {
+        if (isUsingCloudflare(hostname)) {
             val dohResult = resolveWithDoh(hostname)
             if (dohResult.isNotEmpty()) {
-                ipCache[hostname] = dohResult
+                putCache(hostname, dohResult)
                 return dohResult
             }
         }
@@ -110,26 +143,36 @@ object FallbackDns : Dns {
             }
             if (isPoisoned) {
                 Log.w(TAG, "DNS Sistem mengembalikan IP blokir/sinkhole untuk $hostname. Beralih ke Cloudflare 1.1.1.1 DoH...")
-                cloudflareHosts.add(hostname)
+                cloudflareHosts[hostname] = System.currentTimeMillis()
                 val dohResult = resolveWithDoh(hostname)
                 if (dohResult.isNotEmpty()) {
-                    ipCache[hostname] = dohResult
+                    putCache(hostname, dohResult)
                     return dohResult
                 }
+                // Jangan simpan IP sinkhole: kegagalan DoH sesaat tidak boleh mengunci host
+                // ke alamat blokir. Request berikutnya akan mencoba lagi.
+                throw UnknownHostException("DNS sistem mengembalikan IP blokir untuk $hostname dan DoH gagal")
             }
 
-            ipCache[hostname] = systemIps
+            putCache(hostname, systemIps)
             return systemIps
+        } catch (e: UnknownHostException) {
+            if (e.message?.startsWith("DNS sistem mengembalikan IP blokir") == true) throw e
+            return resolveAfterSystemFailure(hostname, e)
         } catch (e: Exception) {
-            Log.w(TAG, "DNS Sistem gagal untuk $hostname (${e.message}). Beralih ke Cloudflare 1.1.1.1 DoH...")
-            cloudflareHosts.add(hostname)
-            val dohResult = resolveWithDoh(hostname)
-            if (dohResult.isNotEmpty()) {
-                ipCache[hostname] = dohResult
-                return dohResult
-            }
-            throw UnknownHostException("Gagal me-resolve $hostname: DNS sistem dan Cloudflare DoH keduanya gagal")
+            return resolveAfterSystemFailure(hostname, e)
         }
+    }
+
+    private fun resolveAfterSystemFailure(hostname: String, cause: Exception): List<InetAddress> {
+        Log.w(TAG, "DNS Sistem gagal untuk $hostname (${cause.message}). Beralih ke Cloudflare 1.1.1.1 DoH...")
+        cloudflareHosts[hostname] = System.currentTimeMillis()
+        val dohResult = resolveWithDoh(hostname)
+        if (dohResult.isNotEmpty()) {
+            putCache(hostname, dohResult)
+            return dohResult
+        }
+        throw UnknownHostException("Gagal me-resolve $hostname: DNS sistem dan Cloudflare DoH keduanya gagal")
     }
 
     /**
@@ -196,7 +239,10 @@ class DnsFallbackInterceptor : Interceptor {
         return try {
             chain.proceed(request)
         } catch (e: IOException) {
-            if (!FallbackDns.isUsingCloudflare(host)) {
+            // A cancelled call or a stalled body is not a DNS problem. Retrying them doubled
+            // the wait and pinned the host to DoH for no reason.
+            val dnsRelated = !chain.call().isCanceled() && isDnsOrConnectFailure(e)
+            if (dnsRelated && !FallbackDns.isUsingCloudflare(host)) {
                 Log.w("DnsFallbackInterceptor", "Koneksi ke $host gagal (${e.javaClass.simpleName}: ${e.message}). Me-retry dengan Cloudflare 1.1.1.1...")
                 FallbackDns.markHostFailed(host)
                 // Retry request dengan rute baru (yang kini akan menggunakan Cloudflare DoH)
@@ -205,5 +251,14 @@ class DnsFallbackInterceptor : Interceptor {
                 throw e
             }
         }
+    }
+
+    private fun isDnsOrConnectFailure(e: IOException): Boolean = when (e) {
+        is java.net.UnknownHostException,
+        is java.net.ConnectException,
+        is java.net.NoRouteToHostException,
+        is javax.net.ssl.SSLException -> true
+        is java.net.SocketTimeoutException -> e.message?.contains("connect", ignoreCase = true) == true
+        else -> false
     }
 }

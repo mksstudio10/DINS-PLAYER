@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -216,7 +217,6 @@ fun MultiStreamScreen(
     var lastPickerSlot by remember {
         mutableIntStateOf(if (initialAutoPickSlot in 0 until MultiStreamManager.MAX_SLOTS) initialAutoPickSlot else 0)
     }
-    var clockText by remember { mutableStateOf("") }
     var pendingHudFocus by remember { mutableStateOf(PendingHudFocus.NONE) }
     var wasPickerOpen by remember { mutableStateOf(false) }
 
@@ -280,14 +280,6 @@ fun MultiStreamScreen(
     LaunchedEffect(showHud, isLocked) {
         if (!showHud && !isLocked && channelPickerSlot == null && !showExitDialog) {
             runCatching { activeTileFocusRequester.requestFocus() }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
-        while (isActive) {
-            clockText = formatter.format(Date())
-            delay(15_000L)
         }
     }
 
@@ -531,7 +523,6 @@ fun MultiStreamScreen(
                 layoutMode = layoutMode,
                 cap720p = cap720p,
                 activeAudioSlot = activeAudioSlot,
-                clockText = clockText,
                 showRotateButton = !isTv,
                 isLandscape = isLandscape,
                 activeTileFocusRequester = activeTileFocusRequester,
@@ -761,6 +752,7 @@ fun StreamTile(
 ) {
     val tileShape = RoundedCornerShape(12.dp)
     val isOccupied = slotState.channel != null
+    val isErrorState = isOccupied && slotState.playerState is PlayerState.Error
 
     val borderWidth = when {
         slotState.isAudioActive -> 2.5.dp
@@ -773,22 +765,27 @@ fun StreamTile(
         else -> DividerColor
     }
 
-    val interactionModifier = if (isOccupied) {
-        Modifier.combinedClickable(
-            onClick = onTapOccupied,
-            onDoubleClick = onDoubleTapOccupied,
-            onLongClick = onLongPressOccupied,
-        )
+    val tileModifier = if (isErrorState) {
+        // Error tiles hand D-pad focus and clickability directly to Retry/Replace pills so
+        // the outer tile clickable/focusProperties never traps or bypasses those actions.
+        Modifier
+            .fillMaxSize()
+            .clip(tileShape)
+            .border(borderWidth, borderColor, tileShape)
     } else {
-        Modifier.combinedClickable(
-            onClick = onTapEmpty,
-        )
-    }
-
-    val frMod = if (tileFocusRequester != null) Modifier.focusRequester(tileFocusRequester) else Modifier
-
-    Box(
-        modifier = frMod
+        val interactionModifier = if (isOccupied) {
+            Modifier.combinedClickable(
+                onClick = onTapOccupied,
+                onDoubleClick = onDoubleTapOccupied,
+                onLongClick = onLongPressOccupied,
+            )
+        } else {
+            Modifier.combinedClickable(
+                onClick = onTapEmpty,
+            )
+        }
+        val frMod = if (tileFocusRequester != null) Modifier.focusRequester(tileFocusRequester) else Modifier
+        frMod
             .fillMaxSize()
             .focusProperties {
                 upFocusTarget?.let { up = it }
@@ -800,7 +797,9 @@ fun StreamTile(
             .border(borderWidth, borderColor, tileShape)
             .tvFocusRing(tileShape)
             .then(interactionModifier)
-    ) {
+    }
+
+    Box(modifier = tileModifier) {
         if (!isOccupied) {
             SlotEmptyCard(
                 slotIndex = slotIndex,
@@ -815,6 +814,11 @@ fun StreamTile(
                         message = state.message,
                         onRetry = onRetry,
                         onReplace = onOpenPicker,
+                        retryFocusRequester = tileFocusRequester,
+                        upFocusTarget = upFocusTarget,
+                        downFocusTarget = downFocusTarget,
+                        leftFocusTarget = leftFocusTarget,
+                        rightFocusTarget = rightFocusTarget,
                     )
                 }
                 else -> {
@@ -1036,7 +1040,13 @@ private fun SlotErrorCard(
     message: String,
     onRetry: () -> Unit,
     onReplace: () -> Unit,
+    retryFocusRequester: FocusRequester? = null,
+    upFocusTarget: FocusRequester? = null,
+    downFocusTarget: FocusRequester? = null,
+    leftFocusTarget: FocusRequester? = null,
+    rightFocusTarget: FocusRequester? = null,
 ) {
+    val replaceFocusRequester = remember { FocusRequester() }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1079,12 +1089,28 @@ private fun SlotErrorCard(
                     label = com.dinsplayer.app.core.i18n.S.retry,
                     accent = true,
                     onClick = onRetry,
+                    modifier = Modifier
+                        .let { m -> if (retryFocusRequester != null) m.focusRequester(retryFocusRequester) else m }
+                        .focusProperties {
+                            upFocusTarget?.let { up = it }
+                            downFocusTarget?.let { down = it }
+                            leftFocusTarget?.let { left = it }
+                            right = replaceFocusRequester
+                        },
                 )
                 CompactActionPill(
                     icon = Icons.Default.SwapHoriz,
                     label = com.dinsplayer.app.core.i18n.S.replace,
                     accent = false,
                     onClick = onReplace,
+                    modifier = Modifier
+                        .focusRequester(replaceFocusRequester)
+                        .focusProperties {
+                            upFocusTarget?.let { up = it }
+                            downFocusTarget?.let { down = it }
+                            retryFocusRequester?.let { left = it }
+                            rightFocusTarget?.let { right = it }
+                        },
                 )
             }
         }
@@ -1097,10 +1123,12 @@ private fun CompactActionPill(
     label: String,
     accent: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val pillShape = RoundedCornerShape(8.dp)
     Row(
-        modifier = Modifier
+        modifier = modifier
+            .defaultMinSize(minHeight = 36.dp)
             .clip(pillShape)
             .background(if (accent) AccentBlueSoft else BgSurface)
             .border(1.dp, if (accent) AccentBlue else DividerColor, pillShape)
@@ -1133,7 +1161,6 @@ fun MultiHud(
     layoutMode: MultiLayoutMode,
     cap720p: Boolean,
     activeAudioSlot: Int?,
-    clockText: String,
     showRotateButton: Boolean,
     isLandscape: Boolean,
     activeTileFocusRequester: FocusRequester,
@@ -1154,6 +1181,14 @@ fun MultiHud(
     onFullscreenSlot: (Int) -> Unit,
     onCloseSlot: (Int) -> Unit,
 ) {
+    // Tick only while the HUD is mounted so hidden clock ticks never recompose the 4 video tiles.
+    val clockText by androidx.compose.runtime.produceState(initialValue = "") {
+        val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
+        while (isActive) {
+            value = formatter.format(Date())
+            delay(15_000L)
+        }
+    }
     val populatedCount = slots.take(layoutMode.slotCount).count { it.channel != null }
     val selectedSlot = selectedSlotIndex?.takeIf { it in 0 until layoutMode.slotCount }?.let { idx ->
         slots.getOrNull(idx)?.takeIf { it.channel != null }
