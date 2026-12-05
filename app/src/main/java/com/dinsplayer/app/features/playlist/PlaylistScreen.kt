@@ -137,34 +137,59 @@ fun PlaylistScreen(
     var draggingPlaylistId by remember { mutableStateOf<Long?>(null) }
     var draggingOffsetY by remember { mutableFloatStateOf(0f) }
     var tvReorderingId by remember { mutableStateOf<Long?>(null) }
-    // Flag: user sudah mengubah urutan, tahan sinkronisasi dari DB sampai persist selesai.
+    // Flag: user sudah mengubah urutan, tahan sinkronisasi dari DB sampai DB meng-emit urutan baru.
     var reorderDirty by remember { mutableStateOf(false) }
+    var pendingOrderedIds by remember { mutableStateOf<List<Long>?>(null) }
+    var lastDragSwappedIndex by remember { mutableIntStateOf(-1) }
+    var edgeScrollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    // Hanya sinkronisasi dari DB ketika tidak sedang drag/reorder DAN urutan tidak sedang dirty.
-    // Keying on the flags too ensures localPlaylists resyncs immediately once dirty clears.
-    LaunchedEffect(playlists, draggingPlaylistId, tvReorderingId, reorderDirty) {
+    LaunchedEffect(playlists, draggingPlaylistId, tvReorderingId, reorderDirty, pendingOrderedIds) {
+        val targetOrder = pendingOrderedIds
+        if (reorderDirty && targetOrder != null && draggingPlaylistId == null && tvReorderingId == null) {
+            if (playlists.map { it.id } == targetOrder) {
+                reorderDirty = false
+                pendingOrderedIds = null
+                localPlaylists = playlists
+            }
+            return@LaunchedEffect
+        }
         if (draggingPlaylistId == null && tvReorderingId == null && !reorderDirty) {
             localPlaylists = playlists
         }
     }
 
-    // filteredPlaylists untuk tampilan UI — di-recompute setiap kali localPlaylists / searchQuery berubah
-    val filteredPlaylists = remember(localPlaylists, searchQuery) {
-        if (searchQuery.isBlank()) localPlaylists
-        else localPlaylists.filter {
+    // Safety release in case Room emits an identical list (e.g. item dragged back to start).
+    LaunchedEffect(reorderDirty, pendingOrderedIds) {
+        if (reorderDirty && pendingOrderedIds != null) {
+            delay(1500L)
+            if (draggingPlaylistId == null && tvReorderingId == null) {
+                reorderDirty = false
+                pendingOrderedIds = null
+            }
+        }
+    }
+
+    val displayedPlaylists = if (draggingPlaylistId != null || tvReorderingId != null || reorderDirty) {
+        localPlaylists
+    } else {
+        playlists
+    }
+
+    // filteredPlaylists untuk tampilan UI — di-recompute setiap kali displayedPlaylists / searchQuery berubah
+    val filteredPlaylists = remember(displayedPlaylists, searchQuery) {
+        if (searchQuery.isBlank()) displayedPlaylists
+        else displayedPlaylists.filter {
             it.name.contains(searchQuery, ignoreCase = true) ||
             it.source.contains(searchQuery, ignoreCase = true) ||
             it.serverUrl.contains(searchQuery, ignoreCase = true)
         }
     }
 
-    // FIX: Fungsi ini selalu membaca localPlaylists dan searchQuery LANGSUNG dari MutableState
+    // FIX: Fungsi ini selalu membaca displayedPlaylists dan searchQuery LANGSUNG dari MutableState
     // pada saat dipanggil — bukan dari filteredPlaylists yang stale di closure pointerInput.
-    // pointerInput(playlist.id) tidak re-execute saat recompose, sehingga closure di dalamnya
-    // menangkap referensi lama. Dengan membaca dari MutableState, hasilnya selalu fresh.
     fun currentFiltered(): List<Playlist> {
-        val snap = localPlaylists          // baca MutableState.value → selalu current
-        val q    = searchQuery             // baca MutableState.value → selalu current
+        val snap = displayedPlaylists
+        val q    = searchQuery
         return if (q.isBlank()) snap
                else snap.filter {
                    it.name.contains(q, ignoreCase = true) ||
@@ -180,7 +205,7 @@ fun PlaylistScreen(
         val targetIdx  = (currentIdx + delta).coerceIn(0, fresh.lastIndex)
         if (targetIdx  == currentIdx) return null
         val movedFiltered = movePlaylistItem(fresh.map { it.id }, currentIdx, targetIdx)
-        val snap          = localPlaylists           // baca MutableState.value
+        val snap          = displayedPlaylists
         val mergedAllIds  = mergeFilteredOrder(snap.map { it.id }, movedFiltered)
         val byId          = snap.associateBy { it.id }
         localPlaylists    = mergedAllIds.mapNotNull { byId[it] }
@@ -190,16 +215,20 @@ fun PlaylistScreen(
 
     fun commitPlaylistOrder() {
         val orderedIds = localPlaylists.map { it.id }
+        pendingOrderedIds = orderedIds
         scope.launch {
             dao.persistOrder(orderedIds)
-            // Setelah persist selesai baru izinkan DB sync kembali
-            reorderDirty = false
         }
     }
 
     BackHandler(enabled = tvReorderingId != null) {
         tvReorderingId = null
         commitPlaylistOrder()
+    }
+
+    BackHandler(enabled = showSearch) {
+        searchQuery = ""
+        showSearch = false
     }
 
     DisposableEffect(Unit) {
@@ -291,7 +320,7 @@ fun PlaylistScreen(
                     ) {
                         Icon(Icons.Filled.Close, contentDescription = com.dinsplayer.app.core.i18n.S.close, tint = TextSecondary)
                     }
-                    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+                    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
                 } else {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(com.dinsplayer.app.core.i18n.S.playlistTitle, style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, color = TextPrimary))
@@ -442,6 +471,7 @@ fun PlaylistScreen(
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 draggingPlaylistId = playlist.id
                                                 draggingOffsetY = 0f
+                                                lastDragSwappedIndex = -1
                                             },
                                             onDrag = { change, dragAmount ->
                                                 change.consume()
@@ -449,6 +479,10 @@ fun PlaylistScreen(
                                                 val visible = listState.layoutInfo.visibleItemsInfo
                                                 val currentInfo = visible.firstOrNull { it.key == playlist.id }
                                                     ?: return@detectDragGesturesAfterLongPress
+                                                if (currentInfo.index == lastDragSwappedIndex) {
+                                                    return@detectDragGesturesAfterLongPress
+                                                }
+                                                lastDragSwappedIndex = -1
                                                 val draggedCenter = currentInfo.offset + currentInfo.size / 2f + draggingOffsetY
                                                 val visiblePos = visible.indexOf(currentInfo)
                                                 val above = visible.getOrNull(visiblePos - 1)
@@ -457,32 +491,47 @@ fun PlaylistScreen(
                                                     if (moveVisiblePlaylist(playlist.id, -1) != null) {
                                                         // Snap offset ke selisih posisi baru agar item tidak melompat
                                                         draggingOffsetY += (currentInfo.offset - above.offset).toFloat()
+                                                        lastDragSwappedIndex = currentInfo.index
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     }
                                                 } else if (below != null && draggedCenter > below.offset + below.size / 2f) {
                                                     if (moveVisiblePlaylist(playlist.id, +1) != null) {
                                                         draggingOffsetY -= (below.offset - currentInfo.offset).toFloat()
+                                                        lastDragSwappedIndex = currentInfo.index
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     }
                                                 }
                                                 val viewportTop = listState.layoutInfo.viewportStartOffset.toFloat()
                                                 val viewportBottom = listState.layoutInfo.viewportEndOffset.toFloat()
-                                                if (currentInfo.offset + draggingOffsetY < viewportTop + 72f) {
-                                                    scope.launch { listState.scrollBy(-18f) }
-                                                } else if (currentInfo.offset + currentInfo.size + draggingOffsetY > viewportBottom - 72f) {
-                                                    scope.launch { listState.scrollBy(18f) }
+                                                val scrollDelta = when {
+                                                    currentInfo.offset + draggingOffsetY < viewportTop + 72f -> -18f
+                                                    currentInfo.offset + currentInfo.size + draggingOffsetY > viewportBottom - 72f -> 18f
+                                                    else -> 0f
+                                                }
+                                                if (scrollDelta != 0f && edgeScrollJob?.isActive != true) {
+                                                    edgeScrollJob = scope.launch {
+                                                        listState.scrollBy(scrollDelta)
+                                                        delay(16L)
+                                                    }
                                                 }
                                             },
                                             onDragEnd = {
+                                                edgeScrollJob?.cancel()
+                                                edgeScrollJob = null
+                                                lastDragSwappedIndex = -1
                                                 draggingPlaylistId = null
                                                 draggingOffsetY = 0f
                                                 commitPlaylistOrder()
                                             },
                                             onDragCancel = {
                                                 // Batalkan drag: kembalikan urutan dari snapshot terbaru DB
+                                                edgeScrollJob?.cancel()
+                                                edgeScrollJob = null
+                                                lastDragSwappedIndex = -1
                                                 draggingPlaylistId = null
                                                 draggingOffsetY = 0f
                                                 reorderDirty = false
+                                                pendingOrderedIds = null
                                                 localPlaylists = latestPlaylists
                                             }
                                         )
@@ -620,21 +669,24 @@ fun PlaylistScreen(
                     isSaving = true
 
                     scope.launch {
-                        if (newPlaylist.id > 0L) {
-                            // Mode edit: id sudah disematkan oleh dialog
-                            dao.update(newPlaylist)
-                        } else {
-                            // Mode tambah baru
-                            val shouldBeActive = playlists.isEmpty() || newPlaylist.isActive
-                            val nextTopOrder = (playlists.minOfOrNull { it.sortOrder } ?: 0) - 1
-                            val candidate = newPlaylist.copy(isActive = shouldBeActive, sortOrder = nextTopOrder)
-                            if (shouldBeActive) {
-                                dao.insertAndActivate(candidate)
+                        try {
+                            if (newPlaylist.id > 0L) {
+                                // Mode edit: id sudah disematkan oleh dialog
+                                dao.update(newPlaylist)
                             } else {
-                                dao.insert(candidate)
+                                // Mode tambah baru
+                                val shouldBeActive = playlists.isEmpty() || newPlaylist.isActive
+                                val nextTopOrder = (playlists.minOfOrNull { it.sortOrder } ?: 0) - 1
+                                val candidate = newPlaylist.copy(isActive = shouldBeActive, sortOrder = nextTopOrder)
+                                if (shouldBeActive) {
+                                    dao.insertAndActivate(candidate)
+                                } else {
+                                    dao.insert(candidate)
+                                }
                             }
+                        } finally {
+                            isSaving = false
                         }
-                        isSaving = false
                     }
                     showAddDialog = false
                     playlistToEdit = null
@@ -833,6 +885,11 @@ private fun PlaylistCard(
                     }
                 ) {
                     var upFocused by remember { mutableStateOf(false) }
+                    LaunchedEffect(canMoveUp) {
+                        if (!canMoveUp && upFocused) {
+                            runCatching { reorderDoneFocusRequester.requestFocus() }
+                        }
+                    }
                     OutlinedButton(
                         onClick = onMoveUp,
                         enabled = canMoveUp,
@@ -853,6 +910,11 @@ private fun PlaylistCard(
                     }
 
                     var downFocused by remember { mutableStateOf(false) }
+                    LaunchedEffect(canMoveDown) {
+                        if (!canMoveDown && downFocused) {
+                            runCatching { reorderDoneFocusRequester.requestFocus() }
+                        }
+                    }
                     OutlinedButton(
                         onClick = onMoveDown,
                         enabled = canMoveDown,
@@ -1170,9 +1232,20 @@ private fun AddPlaylistDialog(
     val serverUrlFocusRequester = remember { FocusRequester() }
     val usernameFocusRequester = remember { FocusRequester() }
 
+    fun readSampleUpTo64Kb(reader: java.io.Reader): String {
+        val buf = CharArray(65_536)
+        var total = 0
+        while (total < buf.size) {
+            val n = reader.read(buf, total, buf.size - total)
+            if (n < 0) break
+            total += n
+        }
+        return String(buf, 0, total)
+    }
+
     fun importFromUri(uri: android.net.Uri?) {
         // A link shared from another app is a remote playlist, not a file to copy.
-        if (uri != null && (uri.scheme == "http" || uri.scheme == "https")) {
+        if (uri != null && (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true))) {
             urlOrRaw = uri.toString()
             testResult = null
             duplicateError = ""
@@ -1181,6 +1254,7 @@ private fun AddPlaylistDialog(
         }
         if (uri != null) {
             coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                var createdDestFile: java.io.File? = null
                 try {
                     val playlistsDir = java.io.File(context.filesDir, "playlists").apply { if (!exists()) mkdirs() }
                     var displayName: String? = null
@@ -1191,16 +1265,24 @@ private fun AddPlaylistDialog(
                                 displayName = cursor.getString(nameIdx)
                             }
                         }
-                    } catch (e: Exception) { /* ignore query error */ }
-                    if (displayName == null && uri.scheme == "file") {
+                    } catch (_: Exception) { }
+                    if (displayName == null && uri.scheme.equals("file", ignoreCase = true)) {
                         displayName = uri.lastPathSegment
                     }
 
-                    val baseName = displayName?.substringBeforeLast(".")?.ifBlank { null } ?: "local_playlist"
-                    val ext = displayName?.substringAfterLast(".", "m3u") ?: "m3u"
+                    val rawBase = displayName?.substringBeforeLast(".")?.ifBlank { null } ?: "local_playlist"
+                    val baseName = rawBase.replace(Regex("[^a-zA-Z0-9._-]"), "_").trimStart('.').ifBlank { "local_playlist" }
+                    val rawExt = displayName?.substringAfterLast(".", "m3u") ?: "m3u"
+                    val ext = rawExt.replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { "m3u" }
                     val destFile = java.io.File(playlistsDir, "${baseName}_${System.currentTimeMillis()}.$ext")
+                    if (destFile.canonicalFile.parentFile != playlistsDir.canonicalFile) {
+                        throw java.io.IOException("Nama file tidak valid")
+                    }
+                    createdDestFile = destFile
 
-                    context.contentResolver.openInputStream(uri)?.use { input ->
+                    val stream = context.contentResolver.openInputStream(uri)
+                        ?: throw java.io.IOException("Gagal membuka file sumber")
+                    stream.use { input ->
                         destFile.outputStream().use { output ->
                             // Anything can arrive as octet-stream, including a video. Cap the copy
                             // so a wrong file cannot fill internal storage.
@@ -1211,7 +1293,6 @@ private fun AddPlaylistDialog(
                                 if (read < 0) break
                                 total += read
                                 if (total > MAX_PLAYLIST_BYTES) {
-                                    destFile.delete()
                                     throw java.io.IOException("ukuran file melebihi 20 MB, ini bukan file playlist")
                                 }
                                 output.write(buffer, 0, read)
@@ -1219,10 +1300,10 @@ private fun AddPlaylistDialog(
                         }
                     }
 
-                    val sampleText = destFile.bufferedReader().use { r ->
-                        (1..25).mapNotNull { r.readLine() }.joinToString("\n")
-                    }
-                    val isM3u = sampleText.contains("#EXTM3U") || sampleText.contains("#EXTINF:")
+                    val sampleText = destFile.bufferedReader(Charsets.UTF_8).use { readSampleUpTo64Kb(it) }
+                    val isM3u = com.dinsplayer.app.core.network.WebPlaylistExtractor.isPlaylistContent(sampleText) ||
+                        sampleText.contains("#EXTM3U", ignoreCase = true) ||
+                        sampleText.contains("#EXTINF:", ignoreCase = true)
 
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                         urlOrRaw = destFile.absolutePath
@@ -1238,6 +1319,7 @@ private fun AddPlaylistDialog(
                         }
                     }
                 } catch (e: Exception) {
+                    createdDestFile?.delete()
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                         testResult = false
                         testMessage = "Gagal memproses file: ${e.message}"
@@ -1298,24 +1380,30 @@ private fun AddPlaylistDialog(
                 
                 // M3U logic: Local file, URI, or Raw Text
                 val trimmedSource = urlOrRaw.trim()
-                if (trimmedSource.startsWith("content://") || trimmedSource.startsWith("file://") || trimmedSource.startsWith("/")) {
+                if (trimmedSource.startsWith("content://", ignoreCase = true) ||
+                    trimmedSource.startsWith("file://", ignoreCase = true) ||
+                    trimmedSource.startsWith("/")
+                ) {
                     val testPair = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         try {
-                            val sample = if (trimmedSource.startsWith("content://")) {
+                            val sample = if (trimmedSource.startsWith("content://", ignoreCase = true)) {
                                 val uri = android.net.Uri.parse(trimmedSource)
                                 context.contentResolver.openInputStream(uri)?.use { stream ->
-                                    stream.bufferedReader(Charsets.UTF_8).use { r ->
-                                        (1..25).mapNotNull { r.readLine() }.joinToString("\n")
-                                    }
+                                    stream.bufferedReader(Charsets.UTF_8).use { readSampleUpTo64Kb(it) }
                                 } ?: ""
                             } else {
-                                val file = java.io.File(trimmedSource.removePrefix("file://"))
-                                if (!file.exists()) return@withContext Pair(false, "File tidak ditemukan di perangkat")
-                                file.bufferedReader(Charsets.UTF_8).use { r ->
-                                    (1..25).mapNotNull { r.readLine() }.joinToString("\n")
+                                val localPath = if (trimmedSource.startsWith("file://", ignoreCase = true)) {
+                                    android.net.Uri.parse(trimmedSource).path ?: trimmedSource.substring(7)
+                                } else {
+                                    trimmedSource
                                 }
+                                val file = java.io.File(localPath)
+                                if (!file.exists()) return@withContext Pair(false, "File tidak ditemukan di perangkat")
+                                file.bufferedReader(Charsets.UTF_8).use { readSampleUpTo64Kb(it) }
                             }
-                            val isM3u = sample.contains("#EXTM3U") || sample.contains("#EXTINF:")
+                            val isM3u = com.dinsplayer.app.core.network.WebPlaylistExtractor.isPlaylistContent(sample) ||
+                                sample.contains("#EXTM3U", ignoreCase = true) ||
+                                sample.contains("#EXTINF:", ignoreCase = true)
                             if (isM3u) {
                                 Pair(true, "File M3U valid dan siap digunakan")
                             } else {
@@ -1333,7 +1421,9 @@ private fun AddPlaylistDialog(
                 if (!trimmedSource.startsWith("http://", ignoreCase = true) &&
                     !trimmedSource.startsWith("https://", ignoreCase = true)
                 ) {
-                    val isM3u = trimmedSource.contains("#EXTM3U") || trimmedSource.contains("#EXTINF:")
+                    val isM3u = com.dinsplayer.app.core.network.WebPlaylistExtractor.isPlaylistContent(trimmedSource) ||
+                        trimmedSource.contains("#EXTM3U", ignoreCase = true) ||
+                        trimmedSource.contains("#EXTINF:", ignoreCase = true)
                     testResult = isM3u
                     testMessage = if (isM3u) "Isi raw M3U valid" else "Format raw M3U tidak valid"
                     isTesting = false
@@ -1359,7 +1449,10 @@ private fun AddPlaylistDialog(
         }
     }
 
+    var isDownloading by remember { mutableStateOf(false) }
+
     fun handleDownloadToDevice() {
+        if (isDownloading) return
         if (name.isBlank() || urlOrRaw.isBlank()) {
             android.widget.Toast.makeText(context, "Nama dan Link/Isi M3U wajib diisi!", android.widget.Toast.LENGTH_SHORT).show()
             return
@@ -1369,7 +1462,7 @@ private fun AddPlaylistDialog(
             android.widget.Toast.makeText(context, PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE, android.widget.Toast.LENGTH_LONG).show()
             return
         }
-        
+        isDownloading = true
         coroutineScope.launch {
             try {
                 android.widget.Toast.makeText(context, "Mulai mengunduh playlist...", android.widget.Toast.LENGTH_SHORT).show()
@@ -1397,15 +1490,26 @@ private fun AddPlaylistDialog(
                         }
                         is PlaylistProtection.SafeDownloadResult.Failed -> throw Exception(downloadRes.reason)
                     }
-                } else if (trimmedSource.startsWith("/") || trimmedSource.startsWith("file://") || trimmedSource.startsWith("content://")) {
+                } else if (trimmedSource.startsWith("/") ||
+                    trimmedSource.startsWith("file://", ignoreCase = true) ||
+                    trimmedSource.startsWith("content://", ignoreCase = true)
+                ) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        if (trimmedSource.startsWith("content://")) {
+                        val stream = if (trimmedSource.startsWith("content://", ignoreCase = true)) {
                             context.contentResolver.openInputStream(android.net.Uri.parse(trimmedSource))
-                                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                                 ?: throw Exception("Gagal membaca isi file lokal")
                         } else {
-                            java.io.File(trimmedSource.removePrefix("file://")).readText(Charsets.UTF_8)
+                            val localPath = if (trimmedSource.startsWith("file://", ignoreCase = true)) {
+                                android.net.Uri.parse(trimmedSource).path ?: trimmedSource.substring(7)
+                            } else {
+                                trimmedSource
+                            }
+                            java.io.File(localPath).inputStream()
                         }
+                        com.dinsplayer.app.core.network.LimitedInputStream(
+                            stream,
+                            com.dinsplayer.app.core.network.BoundedIo.MAX_PLAYLIST_BYTES,
+                        ).bufferedReader(Charsets.UTF_8).use { it.readText() }
                     }
                 } else {
                     trimmedSource
@@ -1418,6 +1522,8 @@ private fun AddPlaylistDialog(
                 android.widget.Toast.makeText(context, "Berhasil disimpan di $savedPath", android.widget.Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
                 android.widget.Toast.makeText(context, "Gagal menyimpan: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            } finally {
+                isDownloading = false
             }
         }
     }
@@ -1923,9 +2029,11 @@ private fun AddPlaylistDialog(
                         onClick = {
                             val trimmedServer = serverUrl.trim()
                             val trimmedSourceInput = urlOrRaw.trim()
+                            val isXtreamHttp = trimmedServer.startsWith("http://", ignoreCase = true) ||
+                                trimmedServer.startsWith("https://", ignoreCase = true)
                             val sourceValid = when (selectedType) {
                                 0 -> trimmedSourceInput.isNotBlank()
-                                1 -> trimmedServer.startsWith("http") && username.isNotBlank()
+                                1 -> isXtreamHttp && username.isNotBlank()
                                 else -> false
                             }
                             if (name.isBlank() || !sourceValid) {
@@ -1935,7 +2043,7 @@ private fun AddPlaylistDialog(
                                         if (trimmedSourceInput.isBlank()) add("URL atau Isi Raw M3U")
                                     } else {
                                         if (trimmedServer.isBlank()) add("URL Server Xtream")
-                                        else if (!trimmedServer.startsWith("http")) add("URL Server Xtream (harus diawali http:// atau https://)")
+                                        else if (!isXtreamHttp) add("URL Server Xtream (harus diawali http:// atau https://)")
                                         if (username.isBlank()) add("Username")
                                     }
                                 }
@@ -1946,7 +2054,7 @@ private fun AddPlaylistDialog(
                                     val firstMissingRequester = when {
                                         name.isBlank() -> nameFocusRequester
                                         selectedType == 0 && trimmedSourceInput.isBlank() -> urlFocusRequester
-                                        selectedType == 1 && (trimmedServer.isBlank() || !trimmedServer.startsWith("http")) -> serverUrlFocusRequester
+                                        selectedType == 1 && (trimmedServer.isBlank() || !isXtreamHttp) -> serverUrlFocusRequester
                                         selectedType == 1 && username.isBlank() -> usernameFocusRequester
                                         else -> null
                                     }

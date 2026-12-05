@@ -58,7 +58,7 @@ data class Channel(
     val manifestType: String = "", // dash | hls | "" (auto-detect)
     val streamSources: List<StreamSource> = emptyList(),
 ) {
-    private val singleFallbackSources: List<StreamSource> by lazy(LazyThreadSafetyMode.NONE) {
+    private val singleFallbackSources: List<StreamSource> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         listOf(
             StreamSource(
                 url = url,
@@ -96,6 +96,7 @@ data class VideoFolder(
     val videoCount: Int,
     val totalSize: Long,        // bytes
     val thumbnailUri: String = "",
+    val latestDateAdded: Long = 0L,
 )
 
 // ── Stream test form state ─────────────────────────────────────────────────

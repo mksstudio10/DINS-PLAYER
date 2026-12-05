@@ -149,13 +149,27 @@ fun LokalScreen(
             Toast.makeText(context, "Penghapusan dibatalkan", Toast.LENGTH_SHORT).show()
             return@rememberLauncherForActivityResult
         }
-        refreshTrigger++
-        val stillThere = target != null && java.io.File(target.path).exists()
-        Toast.makeText(
-            context,
-            if (stillThere) "File tidak dapat dihapus dari penyimpanan" else "Video berhasil dihapus",
-            Toast.LENGTH_SHORT,
-        ).show()
+        if (target == null) {
+            refreshTrigger++
+            return@rememberLauncherForActivityResult
+        }
+        settingsScope.launch {
+            val stillThere = withContext(Dispatchers.IO) {
+                if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                    // Android 10 RecoverableSecurityException only grants permission; delete must be retried.
+                    runCatching {
+                        context.contentResolver.delete(videoContentUri(target), null, null)
+                    }
+                }
+                java.io.File(target.path).exists()
+            }
+            refreshTrigger++
+            Toast.makeText(
+                context,
+                if (stillThere) "File tidak dapat dihapus dari penyimpanan" else "Video berhasil dihapus",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
     }
 
     LaunchedEffect(hasPermission, refreshTrigger) {
@@ -230,13 +244,13 @@ fun LokalScreen(
                     // Folder list
                     val sortedFolders = remember(folders, sortMode) {
                         when (sortMode) {
-                            0 -> folders // Default Date
-                            1 -> folders.sortedBy { it.name }
+                            0 -> folders.sortedByDescending { it.latestDateAdded }
+                            1 -> folders.sortedBy { it.name.lowercase(java.util.Locale.ROOT) }
                             else -> folders.sortedByDescending { it.totalSize }
                         }
                     }
                     if (folders.isEmpty()) {
-                        EmptyState(com.dinsplayer.app.core.i18n.S.noChannels)
+                        EmptyState(com.dinsplayer.app.core.i18n.S.localTitle)
                     } else if (isGridMode) {
                         // Fixed columns stretched the cards into flat slabs on wide screens:
                         // a 1:1 thumbnail cell grew to 331dp on an 800dp-wide landscape phone.
@@ -275,12 +289,12 @@ fun LokalScreen(
                     val sortedVideos = remember(folderVideos, sortMode) {
                         when (sortMode) {
                             0 -> folderVideos // Default is by date descending
-                            1 -> folderVideos.sortedBy { it.name }
+                            1 -> folderVideos.sortedBy { it.name.lowercase(java.util.Locale.ROOT) }
                             else -> folderVideos.sortedByDescending { it.size }
                         }
                     }
                     if (folderVideos.isEmpty()) {
-                        EmptyState(com.dinsplayer.app.core.i18n.S.localEmptyHint)
+                        EmptyState(com.dinsplayer.app.core.i18n.S.localEmptyHint, showHint = false)
                     } else if (isGridMode) {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = if (wide) 150.dp else 160.dp),
@@ -528,7 +542,9 @@ private fun VideoCard(
         }
         IconButton(
             onClick = onDelete,
-            modifier = Modifier.size(40.dp)
+            modifier = Modifier
+                .size(40.dp)
+                .tvFocusRing(CircleShape),
         ) {
             Icon(
                 Icons.Filled.Delete,
@@ -539,7 +555,9 @@ private fun VideoCard(
         }
         IconButton(
             onClick = onPlay,
-            modifier = Modifier.size(40.dp)
+            modifier = Modifier
+                .size(40.dp)
+                .tvFocusRing(CircleShape),
         ) {
             Icon(Icons.Filled.PlayArrow, contentDescription = com.dinsplayer.app.core.i18n.S.play, tint = AccentBlue, modifier = Modifier.size(24.dp))
         }
@@ -613,7 +631,7 @@ private fun PermissionRequest(
 }
 
 @Composable
-private fun EmptyState(message: String) {
+private fun EmptyState(message: String, showHint: Boolean = true) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Box(
@@ -627,8 +645,10 @@ private fun EmptyState(message: String) {
             }
             Spacer(Modifier.height(20.dp))
             Text(message, style = MaterialTheme.typography.titleMedium.copy(color = TextSecondary, fontWeight = FontWeight.SemiBold))
-            Spacer(Modifier.height(8.dp))
-            Text(com.dinsplayer.app.core.i18n.S.localEmptyHint, style = MaterialTheme.typography.bodySmall.copy(color = TextMuted))
+            if (showHint) {
+                Spacer(Modifier.height(8.dp))
+                Text(com.dinsplayer.app.core.i18n.S.localEmptyHint, style = MaterialTheme.typography.bodySmall.copy(color = TextMuted))
+            }
         }
     }
 }
@@ -746,6 +766,7 @@ private fun VideoCardGrid(
                     .size(32.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.65f))
+                    .tvFocusRing(CircleShape)
                     .clickable { onDelete() },
                 contentAlignment = Alignment.Center
             ) {
@@ -807,11 +828,16 @@ private fun playVideo(context: Context, video: VideoFile, folderVideos: List<Vid
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 private fun checkStoragePermission(context: Context): Boolean {
-    val perm = if (Build.VERSION.SDK_INT >= 33)
-        Manifest.permission.READ_MEDIA_VIDEO
-    else
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    if (Build.VERSION.SDK_INT >= 33) {
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+    val hasRead = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!hasRead) return false
+    return Build.VERSION.SDK_INT >= 29 ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+        PackageManager.PERMISSION_GRANTED
 }
 
 private fun videoCollectionUri(): Uri =
@@ -830,6 +856,7 @@ private fun scanVideoFolders(context: Context): List<VideoFolder> {
         MediaStore.Video.Media.DATA,
         MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
         MediaStore.Video.Media.SIZE,
+        MediaStore.Video.Media.DATE_ADDED,
     )
 
     context.contentResolver.query(collection, projection, null, null, "${MediaStore.Video.Media.DATE_ADDED} DESC")
@@ -838,26 +865,29 @@ private fun scanVideoFolders(context: Context): List<VideoFolder> {
             val dataCol    = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
             val bucketCol  = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
             val sizeCol    = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+            val dateCol    = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
 
             while (cursor.moveToNext()) {
                 val id         = cursor.getLong(idCol)
                 val bucketName = cursor.getString(bucketCol) ?: "Lainnya"
                 val path       = cursor.getString(dataCol) ?: continue
                 val size       = cursor.getLong(sizeCol)
+                val dateAdded  = cursor.getLong(dateCol)
                 val folderPath = path.substringBeforeLast("/")
                 val thumbUri   = ContentUris.withAppendedId(collection, id).toString()
 
                 val existing = folderMap[folderPath]
                 folderMap[folderPath] = VideoFolder(
-                    name         = bucketName,
-                    path         = folderPath,
-                    videoCount   = (existing?.videoCount ?: 0) + 1,
-                    totalSize    = (existing?.totalSize ?: 0L) + size,
-                    thumbnailUri = existing?.thumbnailUri?.ifBlank { thumbUri } ?: thumbUri,
+                    name            = bucketName,
+                    path            = folderPath,
+                    videoCount      = (existing?.videoCount ?: 0) + 1,
+                    totalSize       = (existing?.totalSize ?: 0L) + size,
+                    thumbnailUri    = existing?.thumbnailUri?.ifBlank { thumbUri } ?: thumbUri,
+                    latestDateAdded = maxOf(existing?.latestDateAdded ?: 0L, dateAdded),
                 )
             }
         }
-    return folderMap.values.sortedByDescending { it.videoCount }
+    return folderMap.values.sortedByDescending { it.latestDateAdded }
 }
 
 private fun scanVideosInFolder(context: Context, folderPath: String): List<VideoFile> {
@@ -989,6 +1019,11 @@ private fun DeleteConfirmDialog(
 
                 Spacer(modifier = Modifier.height(4.dp))
 
+                val cancelFocusRequester = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    kotlinx.coroutines.delay(50L)
+                    runCatching { cancelFocusRequester.requestFocus() }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -997,7 +1032,9 @@ private fun DeleteConfirmDialog(
                         onClick = onDismiss,
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp),
+                            .height(46.dp)
+                            .focusRequester(cancelFocusRequester)
+                            .tvFocusRing(RoundedCornerShape(12.dp)),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, DividerColor),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -1015,7 +1052,8 @@ private fun DeleteConfirmDialog(
                         onClick = onConfirm,
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp),
+                            .height(46.dp)
+                            .tvFocusRing(RoundedCornerShape(12.dp)),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ColorError,

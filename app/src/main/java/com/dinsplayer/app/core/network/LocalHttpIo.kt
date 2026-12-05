@@ -32,12 +32,14 @@ internal object LocalHttpIo {
 
         var contentLength = 0
         var sessionToken: String? = null
-        var headerBytes = requestLine.length
+        var headerBytes = requestLine.length + 2
         while (true) {
-            val header = readLine(input, MAX_HEADER_BYTES - headerBytes) ?: break
+            // Keep >= 2 bytes of room for the terminating blank CRLF even at exact MAX_HEADER_BYTES.
+            val remaining = (MAX_HEADER_BYTES + 2 - headerBytes).coerceAtLeast(2)
+            val header = readLine(input, remaining) ?: break
             if (header.isEmpty()) break
-            headerBytes += header.length
-            if (headerBytes > MAX_HEADER_BYTES) throw IOException("Header terlalu besar")
+            headerBytes += header.length + 2
+            if (headerBytes > MAX_HEADER_BYTES + 2) throw IOException("Header terlalu besar")
             when {
                 header.startsWith("Content-Length:", ignoreCase = true) -> {
                     contentLength = header.substringAfter(":").trim().toIntOrNull() ?: 0
@@ -78,7 +80,7 @@ internal object LocalHttpIo {
                 if (!nif.isUp || nif.isLoopback) continue
                 val name = nif.name.lowercase()
                 for (addr in nif.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val ip = addr.hostAddress ?: continue
                         val priority = when {
                             name.startsWith("wlan") || name.startsWith("eth") -> 1
@@ -98,15 +100,15 @@ internal object LocalHttpIo {
     private fun readLine(input: InputStream, maxBytes: Int): String? {
         if (maxBytes <= 0) throw IOException("Header terlalu besar")
         val buffer = java.io.ByteArrayOutputStream(128)
-        var count = 0
+        var rawBytes = 0
         while (true) {
             val b = input.read()
-            if (b == -1) return if (count == 0) null else buffer.toString(Charsets.ISO_8859_1.name())
+            if (b == -1) return if (rawBytes == 0) null else buffer.toString(Charsets.ISO_8859_1.name())
+            rawBytes++
+            if (rawBytes > maxBytes) throw IOException("Header terlalu besar")
             if (b == '\n'.code) break
             if (b != '\r'.code) {
                 buffer.write(b)
-                count++
-                if (count > maxBytes) throw IOException("Header terlalu besar")
             }
         }
         return buffer.toString(Charsets.ISO_8859_1.name())

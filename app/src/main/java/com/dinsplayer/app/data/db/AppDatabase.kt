@@ -60,11 +60,16 @@ interface PlaylistDao {
         setActive(id, true)
     }
 
-    /** Inserts a new active playlist atomically so two rows are never observed active at once. */
+    /** Inserts (or updates) an active playlist atomically so two rows are never observed active at once. */
     @Transaction
     suspend fun insertAndActivate(playlist: Playlist): Long {
         deactivateAll()
-        return insert(playlist.copy(isActive = true))
+        return if (playlist.id > 0L) {
+            update(playlist.copy(isActive = true))
+            playlist.id
+        } else {
+            insert(playlist.copy(id = 0L, isActive = true))
+        }
     }
 
     @Query("UPDATE playlists SET isActive = :active WHERE id = :id")

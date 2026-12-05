@@ -22,6 +22,7 @@ class MultiPlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pausedByStop = savedInstanceState?.getBoolean(KEY_PAUSED_BY_STOP, false) ?: false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -68,11 +69,16 @@ class MultiPlayerActivity : AppCompatActivity() {
 
     override fun onStop() {
         // Home or a screen-off must not leave four decoders and streams running unseen.
-        if (!isFinishing) {
+        if (!isFinishing && !isChangingConfigurations) {
             pausedByStop = true
             MultiStreamManager.pauseAll()
         }
         super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_PAUSED_BY_STOP, pausedByStop)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -95,6 +101,7 @@ class MultiPlayerActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val KEY_PAUSED_BY_STOP = "paused_by_stop"
         private const val EXTRA_CHANNEL_IDS = "extra_channel_ids"
         private const val EXTRA_AUTO_PICK_SLOT = "extra_auto_pick_slot"
 

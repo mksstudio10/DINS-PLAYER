@@ -114,12 +114,13 @@ fun WebServerStreamDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Box(
+            val latestOnDismiss by rememberUpdatedState(onDismiss)
+            Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.72f))
                 .pointerInput(Unit) {
-                    detectTapGestures { onDismiss() }
+                    detectTapGestures { latestOnDismiss() }
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -306,7 +307,11 @@ internal class LocalStreamHttpServer(
     private val getCurrentForm: () -> StreamTestForm,
     private val onStreamSubmitted: (StreamTestForm, Boolean) -> Unit,
 ) {
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
+    private var stopped = false
+    private val serverLock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectionLimiter = kotlinx.coroutines.sync.Semaphore(4)
     private val sessionToken = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
@@ -326,25 +331,37 @@ internal class LocalStreamHttpServer(
             boundSocket = ServerSocket(0)
             port = boundSocket.localPort
         }
-        serverSocket = boundSocket
+        synchronized(serverLock) {
+            if (stopped) {
+                runCatching { boundSocket.close() }
+                return
+            }
+            serverSocket = boundSocket
+        }
 
         scope.launch {
-            while (isActive && serverSocket?.isClosed == false) {
+            while (isActive && !stopped && serverSocket?.isClosed == false) {
                 val client = try {
                     serverSocket?.accept() ?: break
                 } catch (_: Exception) {
                     break
                 }
+                if (!connectionLimiter.tryAcquire()) {
+                    runCatching { client.close() }
+                    continue
+                }
                 launch {
                     // An unhandled exception in a child launch reaches the thread handler and
                     // kills the app; a dropped or slow client must only close its own socket.
                     try {
-                        connectionLimiter.withPermit { handleClient(client) }
+                        handleClient(client)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         runCatching { client.close() }
                         throw e
-                    } catch (e: Throwable) {
+                    } catch (_: Throwable) {
                         runCatching { client.close() }
+                    } finally {
+                        connectionLimiter.release()
                     }
                 }
             }
@@ -352,8 +369,11 @@ internal class LocalStreamHttpServer(
     }
 
     fun stop() {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        synchronized(serverLock) {
+            stopped = true
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+        }
         scope.cancel()
     }
 
@@ -455,16 +475,16 @@ internal class LocalStreamHttpServer(
                 showCustomHeaders = customHeaders.isNotBlank()
             )
 
-            withContext(Dispatchers.Main) {
-                onStreamSubmitted(newForm, playNow)
-            }
-
             val msg = if (playNow) {
                 "✅ Stream dikirim dan langsung diputar di DINS Player!"
             } else {
                 "✅ Data Uji Stream berhasil diisi ke aplikasi!"
             }
             sendJson(out, 200, true, msg)
+
+            withContext(Dispatchers.Main) {
+                onStreamSubmitted(newForm, playNow)
+            }
         } catch (e: Exception) {
             sendJson(out, 500, false, "Gagal memproses data: ${e.message}")
         }

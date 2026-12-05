@@ -28,6 +28,17 @@ class AudioOffsetProcessor : BaseAudioProcessor() {
         AudioOffsetMath.shiftBytes(offsetMs, sampleRateHz, frameSize)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        val encoding = inputAudioFormat.encoding
+        if (!androidx.media3.common.util.Util.isEncodingLinearPcm(encoding) ||
+            encoding == androidx.media3.common.C.ENCODING_PCM_8BIT ||
+            inputAudioFormat.bytesPerFrame <= 0 ||
+            inputAudioFormat.sampleRate <= 0
+        ) {
+            frameSize = 0
+            sampleRateHz = 0
+            netShift = 0
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
         sampleRateHz = inputAudioFormat.sampleRate
         frameSize = inputAudioFormat.bytesPerFrame
         netShift = 0
@@ -56,6 +67,18 @@ class AudioOffsetProcessor : BaseAudioProcessor() {
             val cap = MAX_PAD_BYTES - (MAX_PAD_BYTES % frameSize)
             val pad = minOf(delta, cap)
             netShift += pad
+            if (delta > cap) {
+                // Leave inputBuffer unconsumed while emitting this chunk so remaining silence stays contiguous.
+                val out = replaceOutputBuffer(pad)
+                var left = pad
+                while (left > 0) {
+                    val n = minOf(left, ZERO_CHUNK.size)
+                    out.put(ZERO_CHUNK, 0, n)
+                    left -= n
+                }
+                out.flip()
+                return
+            }
             val out = replaceOutputBuffer(pad + remaining)
             var left = pad
             while (left > 0) {

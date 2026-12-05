@@ -156,7 +156,7 @@ fun AppWallpaper(modifier: Modifier = Modifier) {
         // Hold off decoding any bundled asset on frame 1 until DataStore tells us the mode & slot.
         null
     } else {
-        val bundled = "file:///android_asset/wallpapers/${WALLPAPERS[loadedSlot % WALLPAPERS.size]}.webp"
+        val bundled = "file:///android_asset/wallpapers/${WALLPAPERS[Math.floorMod(loadedSlot, WALLPAPERS.size)]}.webp"
         when (loadedPrefs.first) {
             WallpaperMode.DEFAULT -> bundled
             WallpaperMode.CUSTOM ->
@@ -173,7 +173,11 @@ fun AppWallpaper(modifier: Modifier = Modifier) {
                 model = model,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                onError = { customFailed = true },
+                onError = {
+                    if (loadedPrefs?.first == WallpaperMode.CUSTOM) {
+                        customFailed = true
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
             val veilBrush = remember(BgDeep) {

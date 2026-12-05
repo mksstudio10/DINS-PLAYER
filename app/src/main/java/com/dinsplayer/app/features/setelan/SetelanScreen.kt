@@ -1460,7 +1460,6 @@ private fun EpgManagementDialog(
                                     enabled = !isCheckingRow,
                                     modifier = Modifier
                                         .size(44.dp)
-                                        .then(if (isFirst) Modifier.focusRequester(firstUrlFocusRequester) else Modifier)
                                         .focusProperties {
                                             if (isFirst) up = checkAllFocusRequester
                                             if (isLast) down = inputFocusRequester
@@ -1475,7 +1474,7 @@ private fun EpgManagementDialog(
                                     )
                                 }
 
-                                // Tombol hapus URL
+                                // Tombol hapus URL (always enabled, so initial/up/down D-pad focus never fails while checking)
                                 IconButton(
                                     onClick = {
                                         val nextList = editableUrls.toMutableList().apply { removeAt(index) }
@@ -1491,6 +1490,7 @@ private fun EpgManagementDialog(
                                     },
                                     modifier = Modifier
                                         .size(44.dp)
+                                        .then(if (isFirst) Modifier.focusRequester(firstUrlFocusRequester) else Modifier)
                                         .then(if (isLast && !isFirst) Modifier.focusRequester(lastUrlFocusRequester) else Modifier)
                                         .focusProperties {
                                             if (isFirst) up = checkAllFocusRequester
@@ -1857,7 +1857,14 @@ private fun TosSection(
     title: String,
     content: String
 ) {
-    Column {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .tvFocusRing(RoundedCornerShape(8.dp))
+            .focusable()
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+    ) {
         Text(
             text = title,
             style = MaterialTheme.typography.bodyMedium.copy(
@@ -2055,8 +2062,14 @@ private fun CustomThemeColorDialog(
     }
     var hexInput by remember { mutableStateOf(ThemeColorMath.formatHex(currentArgb)) }
     var hexError by remember { mutableStateOf(false) }
-    val previewTokens = remember(currentArgb) { ThemeColorMath.deriveTokens(currentArgb) }
+    val previewArgb = ThemeColorMath.parseHexColor(hexInput) ?: currentArgb
+    val previewTokens = remember(previewArgb) { ThemeColorMath.deriveTokens(previewArgb) }
     val applyFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(60L)
+        runCatching { applyFocusRequester.requestFocus() }
+    }
 
     val hueGradient = remember {
         Brush.horizontalGradient(
@@ -2347,11 +2360,7 @@ private fun LanguagePickerDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.65f))
-                .clickable(
-                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                )
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
                 .padding(horizontal = 24.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -2360,11 +2369,7 @@ private fun LanguagePickerDialog(
                     .widthIn(max = 460.dp)
                     .heightIn(max = 480.dp)
                     .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                        indication = null,
-                        onClick = {}
-                    ),
+                    .pointerInput(Unit) { detectTapGestures { } },
                 shape = RoundedCornerShape(16.dp),
                 color = BgElevated,
                 tonalElevation = 10.dp

@@ -29,8 +29,8 @@ object UserAgents {
         String(ByteArray(data.size) { i -> (data[i].toInt() xor PREMIUM_KEY[i % PREMIUM_KEY.size].toInt()).toByte() })
     }
 
-    /** True for the premium agent, so callers can keep it out of logs and saved fields. */
-    fun isPremium(ua: String?): Boolean = ua != null && ua == premium
+    /** True for the premium agent (whitespace-trimmed so OWS padding cannot bypass protection). */
+    fun isPremium(ua: String?): Boolean = ua?.trim() == premium
 
     internal fun premiumAgent(): String = premium
 
@@ -40,10 +40,12 @@ object UserAgents {
      */
     fun nonPremiumFetchChain(preferred: String? = null, legacy: List<String> = emptyList()): List<String> {
         val chain = LinkedHashSet<String>()
-        preferred?.takeIf { it.isNotBlank() && it != "EMPTY_UA" && !isPremium(it) }?.let { chain.add(it) }
+        preferred?.trim()?.takeIf { it.isNotBlank() && it != "EMPTY_UA" && !isPremium(it) }?.let { chain.add(it) }
         chain.add(GLOBAL_1)
         chain.add(GLOBAL_2)
-        legacy.filterTo(chain) { it != "EMPTY_UA" && !isPremium(it) }
+        legacy.asSequence()
+            .map { it.trim() }
+            .filterTo(chain) { it != "EMPTY_UA" && !isPremium(it) }
         return chain.toList()
     }
 
@@ -54,11 +56,13 @@ object UserAgents {
      */
     fun fetchChain(preferred: String? = null, legacy: List<String> = emptyList()): List<String> {
         val chain = LinkedHashSet<String>()
-        preferred?.takeIf { it.isNotBlank() && it != "EMPTY_UA" }?.let { chain.add(it) }
+        preferred?.trim()?.takeIf { it.isNotBlank() && it != "EMPTY_UA" }?.let { chain.add(it) }
         chain.add(GLOBAL_1)
         chain.add(GLOBAL_2)
         chain.add(premium)
-        legacy.filterTo(chain) { it != "EMPTY_UA" }
+        legacy.asSequence()
+            .map { it.trim() }
+            .filterTo(chain) { it != "EMPTY_UA" }
         return chain.toList()
     }
 }

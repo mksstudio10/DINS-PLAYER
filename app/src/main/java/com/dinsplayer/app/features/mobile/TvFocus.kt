@@ -173,11 +173,13 @@ internal fun DpadTextInputGuard(
     val interactionSource = remember { MutableInteractionSource() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val latestOnEditingChanged by androidx.compose.runtime.rememberUpdatedState(onEditingChanged)
+    val latestKeyboardController by androidx.compose.runtime.rememberUpdatedState(keyboardController)
 
     fun setEditing(next: Boolean) {
         if (isEditing != next) {
             isEditing = next
-            onEditingChanged?.invoke(next)
+            latestOnEditingChanged?.invoke(next)
         }
     }
 
@@ -185,7 +187,7 @@ internal fun DpadTextInputGuard(
         interactionSource.interactions.collect { interaction ->
             if (interaction is PressInteraction.Press) {
                 setEditing(true)
-                keyboardController?.show()
+                latestKeyboardController?.show()
             }
         }
     }

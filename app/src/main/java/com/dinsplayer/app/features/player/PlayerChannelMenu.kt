@@ -147,6 +147,10 @@ fun PlayerChannelMenu(
         keyboardController?.hide()
         onDismiss()
     }
+    val currentOnDismiss by androidx.compose.runtime.rememberUpdatedState(onDismiss)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val dismissDragThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
+
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(animationSpec = tween(280, easing = androidx.compose.animation.core.FastOutSlowInEasing)),
@@ -160,7 +164,7 @@ fun PlayerChannelMenu(
                 .pointerInput(Unit) {
                     detectTapGestures {
                         keyboardController?.hide()
-                        onDismiss()
+                        currentOnDismiss()
                     }
                 },
             contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter
@@ -179,12 +183,25 @@ fun PlayerChannelMenu(
                         .fillMaxHeight()
                         .fillMaxWidth(0.65f)
                         .background(MenuBgPanel)
-                        .pointerInput(isLandscape) {
-                            detectHorizontalDragGestures { change, dragAmount ->
-                                if (dragAmount > 20f) {
-                                    change.consume()
-                                    keyboardController?.hide()
-                                    onDismiss()
+                        .pointerInput(isLandscape, dismissDragThresholdPx) {
+                            var accumulatedDrag = 0f
+                            var dismissed = false
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    accumulatedDrag = 0f
+                                    dismissed = false
+                                },
+                                onDragEnd = { accumulatedDrag = 0f },
+                                onDragCancel = { accumulatedDrag = 0f },
+                            ) { change, dragAmount ->
+                                if (!dismissed && dragAmount > 0f) {
+                                    accumulatedDrag += dragAmount
+                                    if (accumulatedDrag >= dismissDragThresholdPx) {
+                                        dismissed = true
+                                        change.consume()
+                                        keyboardController?.hide()
+                                        currentOnDismiss()
+                                    }
                                 }
                             }
                         }
@@ -207,12 +224,25 @@ fun PlayerChannelMenu(
                         )
                         .fillMaxWidth()
                         .fillMaxHeight(0.68f)
-                        .pointerInput(isLandscape) {
-                            detectVerticalDragGestures { change, dragAmount ->
-                                if (dragAmount > 20f) {
-                                    change.consume()
-                                    keyboardController?.hide()
-                                    onDismiss()
+                        .pointerInput(isLandscape, dismissDragThresholdPx) {
+                            var accumulatedDrag = 0f
+                            var dismissed = false
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    accumulatedDrag = 0f
+                                    dismissed = false
+                                },
+                                onDragEnd = { accumulatedDrag = 0f },
+                                onDragCancel = { accumulatedDrag = 0f },
+                            ) { change, dragAmount ->
+                                if (!dismissed && dragAmount > 0f) {
+                                    accumulatedDrag += dragAmount
+                                    if (accumulatedDrag >= dismissDragThresholdPx) {
+                                        dismissed = true
+                                        change.consume()
+                                        keyboardController?.hide()
+                                        currentOnDismiss()
+                                    }
                                 }
                             }
                         }
@@ -280,9 +310,12 @@ private fun PortraitLayout(
     onDismiss: () -> Unit,
 ) {
     val groups = remember(channels) {
-        listOf("Semua") + channels.map { it.groupTitle }.filter { it.isNotBlank() }.distinct().sorted()
+        listOf("Semua") + channels.map { it.groupTitle }.filter { it.isNotBlank() && it != "Semua" }.distinct().sorted()
     }
     var selectedGroup by remember { mutableStateOf("Semua") }
+    LaunchedEffect(groups) {
+        if (selectedGroup !in groups) selectedGroup = "Semua"
+    }
     var searchQuery   by remember { mutableStateOf("") }
     val focusManager  = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -487,9 +520,12 @@ private fun LandscapeLayout(
     onDismiss: () -> Unit,
 ) {
     val groups = remember(channels) {
-        listOf("Semua") + channels.map { it.groupTitle }.filter { it.isNotBlank() }.distinct().sorted()
+        listOf("Semua") + channels.map { it.groupTitle }.filter { it.isNotBlank() && it != "Semua" }.distinct().sorted()
     }
     var selectedGroup by remember { mutableStateOf("Semua") }
+    LaunchedEffect(groups) {
+        if (selectedGroup !in groups) selectedGroup = "Semua"
+    }
     var searchQuery   by remember { mutableStateOf("") }
     val keyboardController = LocalSoftwareKeyboardController.current
     val epgData by com.dinsplayer.app.core.epg.EpgManager.epgData.collectAsState()

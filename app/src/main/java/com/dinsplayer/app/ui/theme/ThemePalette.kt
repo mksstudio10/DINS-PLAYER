@@ -141,9 +141,9 @@ internal object ThemeColorMath {
         val accentBrightArgb = hslToArgb(hue, accentBrightSat, accentBrightLight)
         val accentHighlightArgb = hslToArgb(hue, (accentSat * 0.85f), 0.76f)
 
-        // Latar gelap bernuansa halus mengikuti hue tema agar harmonis namun tidak terlalu pekat
-        val bgSat = (rawSat * 0.34f).coerceIn(0.06f, 0.30f)
-        val dividerSat = (rawSat * 0.28f).coerceIn(0.06f, 0.26f)
+        // Latar gelap bernuansa halus mengikuti hue tema, namun tetap netral untuk warna akromatik
+        val bgSat = if (isAchromatic) 0f else (rawSat * 0.34f).coerceIn(0.06f, 0.30f)
+        val dividerSat = if (isAchromatic) 0f else (rawSat * 0.28f).coerceIn(0.06f, 0.26f)
 
         val bgDeepArgb = hslToArgb(hue, bgSat, 0.068f)
         val bgBaseArgb = hslToArgb(hue, bgSat, 0.112f)

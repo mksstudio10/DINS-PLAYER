@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.focus.FocusRequester
@@ -183,9 +185,8 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
     // reload on every metadata change (name, addedAt, isActive toggle on another row).
     val activePlaylist = playlists.firstOrNull { it.isActive }
     val reloadKey = remember(activePlaylist) {
-        // source + serverUrl + username identify the actual content. type changes
-        // (M3U_URL → M3U_FILE after file pick) also need a reload.
-        "${activePlaylist?.id}|${activePlaylist?.type}|${activePlaylist?.source}|${activePlaylist?.serverUrl}|${activePlaylist?.username}"
+        // Reload whenever connection, auth, agent, or header fields change on the active playlist.
+        "${activePlaylist?.id}|${activePlaylist?.type}|${activePlaylist?.source}|${activePlaylist?.serverUrl}|${activePlaylist?.username}|${activePlaylist?.password}|${activePlaylist?.userAgent}|${activePlaylist?.customHeaders}"
     }
 
     LaunchedEffect(reloadKey) {
@@ -219,7 +220,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                 Triple(
                     list,
                     list.toChannelItems(),
-                    list.map { it.groupTitle }.filter { it.isNotBlank() }.distinct().sorted(),
+                    list.map { it.groupTitle }.filter { it.isNotBlank() && it != "Semua" }.distinct().sorted(),
                 )
             }
             channels = fetchedChannels
@@ -565,7 +566,10 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
                         Spacer(Modifier.height(12.dp))
-                        TextButton(onClick = { searchQuery = ""; selectedGroup = "Semua" }) {
+                        TextButton(
+                            onClick = { searchQuery = ""; selectedGroup = "Semua" },
+                            modifier = Modifier.tvFocusRing(RoundedCornerShape(8.dp)),
+                        ) {
                             Text(com.dinsplayer.app.core.i18n.S.resetFilter, color = AccentBlue, fontWeight = FontWeight.SemiBold)
                         }
                     }
@@ -599,8 +603,8 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(filtered, key = { it.id }, contentType = { "channel_grid" }) { channel ->
-                            val epgProgram = remember(channel.id, epgNowMap, normalizedIndex) {
+                        itemsIndexed(filtered, key = { index, ch -> "${ch.id}_$index" }, contentType = { _, _ -> "channel_grid" }) { _, channel ->
+                            val epgProgram = remember(channel.tvgId, channel.name, epgNowMap, normalizedIndex) {
                                 com.dinsplayer.app.core.epg.EpgManager
                                     .resolve(channel.tvgId, channel.name, epgNowMap, normalizedIndex)
                             }
@@ -629,8 +633,8 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(filtered, key = { it.id }, contentType = { "channel_row" }) { channel ->
-                            val epgProgram = remember(channel.id, epgNowMap, normalizedIndex) {
+                        itemsIndexed(filtered, key = { index, ch -> "${ch.id}_$index" }, contentType = { _, _ -> "channel_row" }) { _, channel ->
+                            val epgProgram = remember(channel.tvgId, channel.name, epgNowMap, normalizedIndex) {
                                 com.dinsplayer.app.core.epg.EpgManager
                                     .resolve(channel.tvgId, channel.name, epgNowMap, normalizedIndex)
                             }

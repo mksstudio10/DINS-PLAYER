@@ -59,6 +59,11 @@ class PlayerService : MediaSessionService() {
             release()
             mediaSession = null
         }
+        if (!com.dinsplayer.app.MainActivity.hasActiveInstance() &&
+            !com.dinsplayer.app.features.player.PlayerActivity.hasActiveInstance()
+        ) {
+            Media3Manager.release()
+        }
         super.onDestroy()
     }
 

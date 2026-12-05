@@ -39,8 +39,8 @@ internal fun rememberIsWideNav(): Boolean {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val isTv = remember(context) {
-        (context.getSystemService(Context.UI_MODE_SERVICE) as UiModeManager)
-            .currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)
+            ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
     return isWideNav(isTv, configuration.orientation)
 }

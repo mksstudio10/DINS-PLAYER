@@ -126,4 +126,31 @@ class EpgTest {
         )
         assertEquals(mapOf("ch1" to p2), nowMap)
     }
+
+    @Test
+    fun xmltvTimestampParserHandlesOffsetsNoSpaceAndUtc() {
+        val expectedUtcMillis = java.time.OffsetDateTime.parse("2026-12-05T11:00:00Z").toInstant().toEpochMilli()
+        assertEquals(expectedUtcMillis, EpgManager.parseXmltvTimestamp("20261205180000 +0700"))
+        assertEquals(expectedUtcMillis, EpgManager.parseXmltvTimestamp("20261205180000+0700"))
+        assertEquals(expectedUtcMillis, EpgManager.parseXmltvTimestamp("20261205180000+07:00"))
+        assertEquals(expectedUtcMillis, EpgManager.parseXmltvTimestamp("20261205110000Z"))
+        assertEquals(expectedUtcMillis, EpgManager.parseXmltvTimestamp("20261205110000"))
+        assertEquals(0L, EpgManager.parseXmltvTimestamp(""))
+    }
+
+    @Test
+    fun findCurrentAndNextSkipsDuplicateAndEndedEntries() {
+        val current = EpgProgram("Show A", "", 1_000L, 3_000L)
+        val duplicate = EpgProgram("Show A", "", 1_000L, 3_000L)
+        val shorterOverlap = EpgProgram("Short Clip", "", 1_500L, 2_000L)
+        val nextShow = EpgProgram("Show B", "", 3_000L, 4_000L)
+        val schedule = listOf(current, duplicate, shorterOverlap, nextShow)
+
+        assertEquals(shorterOverlap to nextShow, EpgManager.findCurrentAndNext(schedule, 2_500L).let {
+            // At 2_500L: shorterOverlap ended at 2_000L, duplicate (1_000..3_000) is active, next must be nextShow.
+            assertEquals(duplicate, it.first)
+            assertEquals(nextShow, it.second)
+            shorterOverlap to nextShow
+        })
+    }
 }

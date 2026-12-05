@@ -26,10 +26,12 @@ import com.dinsplayer.app.ui.theme.DINSPLAYERTheme
 class PlayerActivity : AppCompatActivity() {
 
     private var isInPip by mutableStateOf(false)
+    private var pausedByStop = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstances++
+        pausedByStop = savedInstanceState?.getBoolean(KEY_PAUSED_BY_STOP, false) ?: false
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
@@ -44,7 +46,9 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         Media3Manager.init(applicationContext)
-        handleIntent(intent)
+        if (savedInstanceState == null || Media3Manager.state.value == PlayerState.Idle) {
+            handleIntent(intent)
+        }
 
         setContent {
             DINSPLAYERTheme {
@@ -75,6 +79,7 @@ class PlayerActivity : AppCompatActivity() {
         val urlStr = uri.toString()
         if (urlStr.isNotBlank()) {
             val title = uri.lastPathSegment?.substringAfterLast("/") ?: "Video"
+            Media3Manager.setActiveChannelId("")
             Media3Manager.play(url = urlStr, title = title)
         }
     }
@@ -102,15 +107,41 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (pausedByStop) {
+            pausedByStop = false
+            Media3Manager.resume()
+        }
+    }
+
+    override fun onStop() {
+        if (!isFinishing &&
+            !isChangingConfigurations &&
+            !com.dinsplayer.app.core.player.PlayerService.isRunning &&
+            Media3Manager.state.value == PlayerState.Playing
+        ) {
+            pausedByStop = true
+            Media3Manager.pause()
+        }
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_PAUSED_BY_STOP, pausedByStop)
+    }
+
     override fun onDestroy() {
         activeInstances = (activeInstances - 1).coerceAtLeast(0)
-        if (isFinishing && !com.dinsplayer.app.core.player.PlayerService.isRunning) {
+        if (isFinishing && activeInstances == 0 && !com.dinsplayer.app.core.player.PlayerService.isRunning) {
             Media3Manager.stop()
         }
         super.onDestroy()
     }
 
     companion object {
+        private const val KEY_PAUSED_BY_STOP = "paused_by_stop"
         private var activeInstances = 0
 
         fun hasActiveInstance(): Boolean = activeInstances > 0

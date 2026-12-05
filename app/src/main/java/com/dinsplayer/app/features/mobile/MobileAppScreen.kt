@@ -155,7 +155,14 @@ fun MobileAppScreen(
         selectedTab
     }
 
-    val backTarget = resolveBackTab(selectedTab, homeTab)
+    // On wide/TV screens when no active playlist exists, effective home lands on Playlist.
+    val effectiveHomeTab = if (homeTab == TAB_LIVETV && playlistsState != null && !hasActivePlaylist) {
+        TAB_PLAYLIST
+    } else {
+        homeTab
+    }
+
+    val backTarget = resolveBackTab(effectiveTab, effectiveHomeTab)
     BackHandler(enabled = backTarget != null) {
         backTarget?.let { selectedTab = it }
     }
@@ -465,6 +472,12 @@ private fun RailNavItem(
     onClick: () -> Unit,
     onNavigateRight: (() -> Boolean)? = null,
 ) {
+    val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+    val forwardKey = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
+        Key.DirectionLeft
+    } else {
+        Key.DirectionRight
+    }
     Column(
         modifier = Modifier
             .width(80.dp)
@@ -474,7 +487,7 @@ private fun RailNavItem(
             // so on a TV the user cannot see which item the D-pad is currently on.
             .tvFocusRing(RoundedCornerShape(14.dp))
             .onPreviewKeyEvent { keyEvent ->
-                if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionRight) {
+                if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == forwardKey) {
                     if (onNavigateRight != null) {
                         onNavigateRight()
                     } else false

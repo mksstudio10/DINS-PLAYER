@@ -860,7 +860,7 @@ internal class LocalPlaylistHttpServer(
 
             val sourceValid = when (selectedType) {
                 0 -> urlOrRaw.isNotBlank()
-                1 -> (serverUrl.startsWith("http://") || serverUrl.startsWith("https://")) && username.isNotBlank()
+                1 -> (serverUrl.startsWith("http://", ignoreCase = true) || serverUrl.startsWith("https://", ignoreCase = true)) && username.isNotBlank()
                 else -> false
             }
             if (!sourceValid) {
@@ -972,8 +972,10 @@ internal class LocalPlaylistHttpServer(
                 sendJson(out, 400, false, "Silakan masukkan URL atau isi M3U terlebih dahulu")
                 return
             }
-            if (!urlOrRaw.startsWith("http://") && !urlOrRaw.startsWith("https://")) {
-                val isM3u = urlOrRaw.contains("#EXTM3U") || urlOrRaw.contains("#EXTINF:")
+            if (!urlOrRaw.startsWith("http://", ignoreCase = true) && !urlOrRaw.startsWith("https://", ignoreCase = true)) {
+                val isM3u = com.dinsplayer.app.core.network.WebPlaylistExtractor.isPlaylistContent(urlOrRaw) ||
+                    urlOrRaw.contains("#EXTM3U", ignoreCase = true) ||
+                    urlOrRaw.contains("#EXTINF:", ignoreCase = true)
                 sendJson(out, 200, isM3u, if (isM3u) "✅ Isi raw M3U valid" else "⚠️ Format raw M3U tidak valid")
                 return
             }
@@ -1005,7 +1007,7 @@ internal class LocalPlaylistHttpServer(
                 return
             }
 
-            val isUrl = urlOrRaw.startsWith("http://") || urlOrRaw.startsWith("https://")
+            val isUrl = urlOrRaw.startsWith("http://", ignoreCase = true) || urlOrRaw.startsWith("https://", ignoreCase = true)
             val contentToSave = if (isUrl) {
                 when (
                     val res = PlaylistProtection.fetchM3uForDeviceDownload(
@@ -1257,7 +1259,7 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
 
   <div id="m3uFields">
     <div class="field">
-      <textarea id="urlOrRaw" placeholder="URL atau Isi Raw M3U" oninput="onManualSourceInput()"></textarea>
+      <textarea id="urlOrRaw" autocapitalize="off" autocorrect="off" placeholder="URL atau Isi Raw M3U" oninput="onManualSourceInput()"></textarea>
       <div class="file-row">
         <span id="fileNameHint" style="font-size:11px;color:var(--text-secondary);">Pilih file .m3u/.txt atau tempel URL/playlist</span>
         <div style="display:flex;gap:6px;">
@@ -1273,10 +1275,10 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
 
   <div id="xtreamFields" class="hidden">
     <div class="field">
-      <input type="text" id="serverUrl" placeholder="URL Server Xtream (contoh: http://domain.com:8080)">
+      <input type="text" id="serverUrl" autocapitalize="off" autocorrect="off" placeholder="URL Server Xtream (contoh: http://domain.com:8080)">
     </div>
     <div class="field">
-      <input type="text" id="username" placeholder="Username">
+      <input type="text" id="username" autocapitalize="off" autocorrect="off" placeholder="Username">
     </div>
     <div class="field" style="position:relative;">
       <input type="password" id="password" placeholder="Password" style="padding-right:64px;">
@@ -1393,7 +1395,10 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     if (!file) return;
     isFileUpload = true;
     uploadedFileName = file.name;
-    document.getElementById('fileNameHint').innerText = 'File dipilih: ' + file.name;
+    uploadedFileContent = '';
+    document.getElementById('submitBtn').disabled = true;
+    document.getElementById('testBtn').disabled = true;
+    document.getElementById('fileNameHint').innerText = 'Membaca file: ' + file.name + '...';
     var nameInput = document.getElementById('name');
     if (!nameInput.value.trim()) {
       nameInput.value = file.name.replace(/\.[^/.]+$/, '');
@@ -1402,6 +1407,17 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     reader.onload = function(evt) {
       uploadedFileContent = evt.target.result || '';
       document.getElementById('urlOrRaw').value = file.name;
+      document.getElementById('fileNameHint').innerText = 'File dipilih: ' + file.name;
+      document.getElementById('submitBtn').disabled = false;
+      document.getElementById('testBtn').disabled = false;
+    };
+    reader.onerror = function() {
+      isFileUpload = false;
+      uploadedFileName = '';
+      uploadedFileContent = '';
+      document.getElementById('fileNameHint').innerText = 'Gagal membaca file';
+      document.getElementById('submitBtn').disabled = false;
+      document.getElementById('testBtn').disabled = false;
     };
     reader.readAsText(file);
   }
@@ -1500,6 +1516,7 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
       if (res.ok) {
         document.getElementById('name').value = '';
         document.getElementById('urlOrRaw').value = '';
+        document.getElementById('fileInput').value = '';
         onManualSourceInput();
       }
     })

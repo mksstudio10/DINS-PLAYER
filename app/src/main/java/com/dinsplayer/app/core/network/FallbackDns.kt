@@ -176,13 +176,20 @@ object FallbackDns : Dns {
     }
 
     /**
-     * Query DNS-over-HTTPS ke Cloudflare 1.1.1.1 (dengan fallback ke 1.0.0.1 dan Google 8.8.8.8)
+     * Query DNS-over-HTTPS ke Cloudflare 1.1.1.1 (dengan fallback ke 1.0.0.1 dan Google 8.8.8.8),
+     * mencoba record A terlebih dahulu lalu AAAA untuk domain IPv6-only.
      */
     private fun resolveWithDoh(hostname: String): List<InetAddress> {
+        val ipv4 = queryDoh(hostname, "A")
+        if (ipv4.isNotEmpty()) return ipv4
+        return queryDoh(hostname, "AAAA")
+    }
+
+    private fun queryDoh(hostname: String, recordType: String): List<InetAddress> {
         val endpoints = listOf(
-            "https://1.1.1.1/dns-query?name=$hostname&type=A",
-            "https://1.0.0.1/dns-query?name=$hostname&type=A",
-            "https://8.8.8.8/resolve?name=$hostname&type=A"
+            "https://1.1.1.1/dns-query?name=$hostname&type=$recordType",
+            "https://1.0.0.1/dns-query?name=$hostname&type=$recordType",
+            "https://8.8.8.8/resolve?name=$hostname&type=$recordType"
         )
 
         for (endpoint in endpoints) {

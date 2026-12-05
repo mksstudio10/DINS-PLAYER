@@ -103,9 +103,10 @@ object MultiStreamManager {
     private val _cap720p = MutableStateFlow(true)
     val cap720p: StateFlow<Boolean> = _cap720p.asStateFlow()
 
-    // Satu ExoPlayer + TrackSelector + AudioOffsetProcessor independen per slot
+    // Satu ExoPlayer + TrackSelector + DrmProvider + AudioOffsetProcessor independen per slot
     private val players = arrayOfNulls<ExoPlayer>(MAX_SLOTS)
     private val trackSelectors = arrayOfNulls<DefaultTrackSelector>(MAX_SLOTS)
+    private val drmProviders = arrayOfNulls<DrmSessionManagerProvider>(MAX_SLOTS)
     private val audioProcessors = Array(MAX_SLOTS) { AudioOffsetProcessor() }
     private val slotSourceIndices = IntArray(MAX_SLOTS)
     private val slotDrmRetries = IntArray(MAX_SLOTS)
@@ -113,10 +114,12 @@ object MultiStreamManager {
     private val playerSequences = java.util.Collections.synchronizedMap(
         java.util.IdentityHashMap<ExoPlayer, AtomicLong>()
     )
+    private val attachedSequences = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<ExoPlayer, AtomicLong>()
+    )
 
     private var appContext: Context? = null
     private var sharedOkHttpClient: OkHttpClient? = null
-    private var sharedDrmProvider: DrmSessionManagerProvider? = null
     private var sharedRetryPolicy: LoadErrorHandlingPolicy? = null
 
     private val mainHandler: Handler by lazy(LazyThreadSafetyMode.NONE) {
@@ -144,7 +147,6 @@ object MultiStreamManager {
 
         val okClient = StreamPlaybackFactory.createBaseOkHttpClient()
         sharedOkHttpClient = okClient
-        sharedDrmProvider = StreamPlaybackFactory.createDrmProvider(okClient)
         sharedRetryPolicy = StreamPlaybackFactory.createFastRetryPolicy()
 
         val initialLayout = MultiStreamLogic.resolveInitialLayout(initialChannels.size)
@@ -208,7 +210,9 @@ object MultiStreamManager {
         }
         val targetPlayer = players[slotIndex] ?: return
         val seqCounter = playerSequences.getOrPut(targetPlayer) { AtomicLong(0L) }
+        val attachedCounter = attachedSequences.getOrPut(targetPlayer) { AtomicLong(0L) }
         val seq = seqCounter.incrementAndGet()
+        val slotDrmProv = drmProviders[slotIndex]
 
         val sources = channel.resolvedSources()
         val safeIndex = sourceIndex.coerceIn(0, sources.lastIndex)
@@ -225,7 +229,7 @@ object MultiStreamManager {
         playExecutor.execute {
             try {
                 val okClient = sharedOkHttpClient ?: StreamPlaybackFactory.createBaseOkHttpClient()
-                val drmProv = sharedDrmProvider ?: StreamPlaybackFactory.createDrmProvider(okClient)
+                val drmProv = slotDrmProv ?: StreamPlaybackFactory.createDrmProvider(okClient)
                 val retryPol = sharedRetryPolicy ?: StreamPlaybackFactory.createFastRetryPolicy()
 
                 val built = StreamPlaybackFactory.resolveAndBuildMediaSource(
@@ -246,6 +250,7 @@ object MultiStreamManager {
                 runOnMain {
                     val liveIdx = findSlotIndex(targetPlayer)
                     if (liveIdx < 0 || seq != seqCounter.get()) return@runOnMain
+                    attachedCounter.set(seq)
                     updateSlot(liveIdx) { it.copy(streamFormat = built.streamFormat) }
                     targetPlayer.setMediaSource(built.mediaSource)
                     targetPlayer.prepare()
@@ -320,6 +325,7 @@ object MultiStreamManager {
                 mainHandler.postDelayed(switchRunnable, 1000L)
             }
             FallbackAction.FAIL_ALL -> {
+                seqCounter.incrementAndGet()
                 cancelSlotFallback(slotIndex)
                 updateSlot(slotIndex) { it.copy(playerState = PlayerState.Error(message)) }
             }
@@ -383,6 +389,10 @@ object MultiStreamManager {
         trackSelectors[a] = trackSelectors[b]
         trackSelectors[b] = tsA
 
+        val drmA = drmProviders[a]
+        drmProviders[a] = drmProviders[b]
+        drmProviders[b] = drmA
+
         val apA = audioProcessors[a]
         audioProcessors[a] = audioProcessors[b]
         audioProcessors[b] = apA
@@ -441,8 +451,13 @@ object MultiStreamManager {
         runOnMain {
             for (i in 0 until MAX_SLOTS) {
                 val player = players[i] ?: continue
-                if (_slots.value.getOrNull(i)?.channel == null) continue
-                player.seekToDefaultPosition()
+                val slot = _slots.value.getOrNull(i) ?: continue
+                if (slot.channel == null || slot.playerState is PlayerState.Error || player.mediaItemCount == 0) {
+                    continue
+                }
+                if (player.isCurrentMediaItemLive) {
+                    player.seekToDefaultPosition()
+                }
                 if (player.playbackState == Player.STATE_IDLE) player.prepare()
                 player.playWhenReady = true
             }
@@ -450,6 +465,8 @@ object MultiStreamManager {
     }
 
     private fun buildPlayerForSlot(slotIndex: Int, context: Context) {
+        val okClient = sharedOkHttpClient ?: StreamPlaybackFactory.createBaseOkHttpClient()
+        drmProviders[slotIndex] = StreamPlaybackFactory.createDrmProvider(okClient)
         val audioProcessor = audioProcessors[slotIndex]
         val renderersFactory = StreamPlaybackFactory.createRenderersFactory(context, audioProcessor)
         val populatedCount = _slots.value.count { it.channel != null }
@@ -480,6 +497,9 @@ object MultiStreamManager {
         // Lookup slot index secara dinamis agar Listener tetap akurat setelah swapSlots()
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                val curSeq = playerSequences[player]?.get()
+                val attSeq = attachedSequences[player]?.get()
+                if (curSeq != null && attSeq != curSeq) return
                 val idx = findSlotIndex(player)
                 if (idx < 0) return
                 val state = when (playbackState) {
@@ -493,7 +513,7 @@ object MultiStreamManager {
                         if (player.playWhenReady) PlayerState.Playing else PlayerState.Paused
                     }
                     Player.STATE_ENDED -> {
-                        if (player.isCurrentMediaItemLive || player.duration == androidx.media3.common.C.TIME_UNSET) {
+                        if (player.mediaItemCount > 0 && player.isCurrentMediaItemLive) {
                             player.seekToDefaultPosition()
                             player.prepare()
                             player.play()
@@ -506,6 +526,9 @@ object MultiStreamManager {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val curSeq = playerSequences[player]?.get()
+                val attSeq = attachedSequences[player]?.get()
+                if (curSeq != null && attSeq != curSeq) return
                 val idx = findSlotIndex(player)
                 if (idx < 0) return
                 if (player.playbackState == Player.STATE_READY) {
@@ -515,6 +538,9 @@ object MultiStreamManager {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val curSeq = playerSequences[player]?.get()
+                val attSeq = attachedSequences[player]?.get()
+                if (curSeq == null || attSeq != curSeq) return
                 val idx = findSlotIndex(player)
                 if (idx < 0) return
                 val activeCount = _slots.value.count {
@@ -523,7 +549,7 @@ object MultiStreamManager {
                 val message = StreamPlaybackFactory.mapPlaybackError(error, activeCount)
                 android.util.Log.e("MultiStreamManager", "Slot $idx error: [${error.errorCodeName}]", error)
                 val seqCounter = playerSequences[player] ?: return
-                handleSlotFailure(idx, player, seqCounter.get(), seqCounter, error.errorCode, message)
+                handleSlotFailure(idx, player, attSeq, seqCounter, error.errorCode, message)
             }
         })
 
@@ -536,11 +562,13 @@ object MultiStreamManager {
         cancelSlotFallback(slotIndex)
         slotSourceIndices[slotIndex] = 0
         slotDrmRetries[slotIndex] = 0
+        drmProviders[slotIndex] = null
         updateSlot(slotIndex) { MultiSlotState(slotIndex) }
         runOnMain {
             players[slotIndex]?.let { oldPlayer ->
                 playerSequences[oldPlayer]?.incrementAndGet()
                 playerSequences.remove(oldPlayer)
+                attachedSequences.remove(oldPlayer)
                 oldPlayer.stop()
                 oldPlayer.release()
             }

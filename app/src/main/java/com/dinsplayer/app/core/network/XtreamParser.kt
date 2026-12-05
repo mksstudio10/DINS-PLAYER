@@ -7,10 +7,15 @@ import android.net.Uri
 import com.dinsplayer.app.data.models.Channel
 import com.dinsplayer.app.data.models.Playlist
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -97,17 +102,41 @@ object XtreamParser {
         else -> { skipValue(); null }
     }
 
+    private fun sanitizeHeaderUa(rawUa: String): String =
+        rawUa.filter { !it.isISOControl() && it.code in 0x20..0x7E }.trim()
+
+    private suspend fun executeCancellable(url: String, ua: String): okhttp3.Response {
+        val reqBuilder = Request.Builder().url(url)
+        val cleanUa = sanitizeHeaderUa(ua)
+        if (cleanUa.isNotEmpty()) {
+            reqBuilder.header("User-Agent", cleanUa)
+        }
+        return suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(reqBuilder.build())
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onResponse(call: okhttp3.Call, resp: okhttp3.Response) {
+                    continuation.resume(resp) { _, _, _ -> resp.close() }
+                }
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (continuation.isCancelled) return
+                    continuation.resumeWith(Result.failure(e))
+                }
+            })
+        }
+    }
+
     private fun throwIfAccountRejected(auth: Int, status: String) {
         if (auth == 0) {
-            throw Exception("Login Xtream ditolak. Periksa username dan password.")
+            throw AccountRejectedException("Login Xtream ditolak. Periksa username dan password.")
         }
         if (status.equals("Disabled", ignoreCase = true) ||
             status.equals("Expired", ignoreCase = true)
         ) {
-            throw Exception("Akun Xtream $status. Hubungi penyedia layanan.")
+            throw AccountRejectedException("Akun Xtream $status. Hubungi penyedia layanan.")
         }
         if (status.equals("Banned", ignoreCase = true)) {
-            throw Exception("Akun Xtream diblokir oleh server.")
+            throw AccountRejectedException("Akun Xtream diblokir oleh server.")
         }
     }
 
@@ -121,12 +150,21 @@ object XtreamParser {
     ): String {
         var last: Exception? = null
         for (ua in UserAgents.fetchChain(preferredUa)) {
+            coroutineContext.ensureActive()
             // A failed attempt may already have delivered entries; start the next one clean.
             reset()
             try {
                 streamLiveStreams(url, ua, onProgress, accept)
                 return ua
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: AccountRejectedException) {
+                throw e
             } catch (e: HttpRejectedException) {
+                last = e
+            } catch (e: InvalidResponseException) {
+                last = e
+            } catch (e: JSONException) {
                 last = e
             } catch (e: java.io.IOException) {
                 last = e
@@ -141,10 +179,10 @@ object XtreamParser {
         onProgress: suspend (Int) -> Unit,
         accept: (LiveStreamEntry) -> Unit,
     ) {
-        val response = client.newCall(Request.Builder().url(url).header("User-Agent", ua).build()).execute()
+        val response = executeCancellable(url, ua)
         response.use { resp ->
             if (!resp.isSuccessful) throw HttpRejectedException(resp.code)
-            val body = resp.body ?: throw Exception("Respons server kosong")
+            val body = resp.body ?: throw InvalidResponseException("Respons server kosong")
             JsonReader(
                 java.io.InputStreamReader(LimitedInputStream(body.byteStream(), MAX_JSON_BYTES), Charsets.UTF_8)
             ).use { reader ->
@@ -207,7 +245,7 @@ object XtreamParser {
                         throwIfAccountRejected(auth, status.ifBlank { topStatus })
                         // Genuinely empty result from a healthy panel.
                     }
-                    else -> throw Exception("Format JSON dari server tidak dikenali")
+                    else -> throw InvalidResponseException("Format JSON dari server tidak dikenali")
                 }
             }
         }
@@ -233,18 +271,29 @@ object XtreamParser {
     }
 
     private class HttpRejectedException(code: Int) : Exception("HTTP $code: Server menolak request")
+    private class InvalidResponseException(msg: String) : Exception(msg)
+    private class AccountRejectedException(msg: String) : Exception(msg)
 
     /**
-     * Walks the global, global 2 and premium agents. Only a rejected request or a network
-     * failure moves to the next agent; a bad login or a disabled account is a real answer from
-     * the panel and is thrown straight away.
+     * Walks the global, global 2 and premium agents. Only a rejected request, invalid/WAF
+     * non-JSON payload, or a network failure moves to the next agent; a bad login or a disabled
+     * account is a real answer from the panel and is thrown straight away.
      */
-    private fun fetchJsonArrayWithFallback(url: String, preferredUa: String?): Pair<JSONArray, String> {
+    private suspend fun fetchJsonArrayWithFallback(url: String, preferredUa: String?): Pair<JSONArray, String> {
         var last: Exception? = null
         for (ua in UserAgents.fetchChain(preferredUa)) {
+            coroutineContext.ensureActive()
             try {
                 return fetchJsonArray(url, ua) to ua
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: AccountRejectedException) {
+                throw e
             } catch (e: HttpRejectedException) {
+                last = e
+            } catch (e: InvalidResponseException) {
+                last = e
+            } catch (e: JSONException) {
                 last = e
             } catch (e: java.io.IOException) {
                 last = e
@@ -253,17 +302,17 @@ object XtreamParser {
         throw last ?: Exception("Server tidak merespons")
     }
 
-    private fun fetchJsonArray(url: String, ua: String): JSONArray {
-        val reqBuilder = Request.Builder().url(url).header("User-Agent", ua)
-        val response = client.newCall(reqBuilder.build()).execute()
+    private suspend fun fetchJsonArray(url: String, ua: String): JSONArray {
+        val response = executeCancellable(url, ua)
         if (!response.isSuccessful) {
             response.body?.close()
             throw HttpRejectedException(response.code)
         }
         val responseBody = response.use { resp ->
-            val body = resp.body ?: throw Exception("Respons server kosong")
+            val body = resp.body ?: throw InvalidResponseException("Respons server kosong")
             BoundedIo.readText(body, MAX_CATEGORY_BYTES)
         }
+        if (responseBody.isBlank()) throw InvalidResponseException("Respons server kosong")
         val parsed = org.json.JSONTokener(responseBody).nextValue()
         if (parsed is JSONArray) return parsed
         if (parsed is JSONObject) {
@@ -275,20 +324,10 @@ object XtreamParser {
             val status = (userInfo?.optString("status", "") ?: "").ifBlank {
                 parsed.optString("status", "")
             }
-            if (auth == 0) {
-                throw Exception("Login Xtream ditolak. Periksa username dan password.")
-            }
-            if (status.equals("Disabled", ignoreCase = true) ||
-                status.equals("Expired", ignoreCase = true)
-            ) {
-                throw Exception("Akun Xtream $status. Hubungi penyedia layanan.")
-            }
-            if (status.isNotBlank() && status.equals("Banned", ignoreCase = true)) {
-                throw Exception("Akun Xtream diblokir oleh server.")
-            }
+            throwIfAccountRejected(auth, status)
             // Genuinely empty result from a healthy panel.
             return JSONArray()
         }
-        throw Exception("Format JSON dari server tidak dikenali")
+        throw InvalidResponseException("Format JSON dari server tidak dikenali")
     }
 }

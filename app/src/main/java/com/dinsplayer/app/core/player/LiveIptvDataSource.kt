@@ -44,11 +44,10 @@ class LiveIptvDataSource(private val upstream: DataSource) : DataSource {
     }
 
     override fun open(dataSpec: DataSpec): Long {
-        // URL-shape sniffing was removed: Xtream live URLs look like
-        // `$server/live/$user/$pass/$id.ts`, which matched none of the old patterns,
-        // so isLive stayed false and EOF was never intercepted.
-        isLive = !isVodUrl(dataSpec.uri.toString())
-        return upstream.open(dataSpec)
+        val length = upstream.open(dataSpec)
+        val finalUri = upstream.uri?.toString() ?: dataSpec.uri.toString()
+        isLive = length == C.LENGTH_UNSET.toLong() && !isVodUrl(finalUri)
+        return length
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -64,6 +63,8 @@ class LiveIptvDataSource(private val upstream: DataSource) : DataSource {
     }
 
     override fun getUri(): Uri? = upstream.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 
     override fun close() {
         upstream.close()

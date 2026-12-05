@@ -168,7 +168,7 @@ object StreamPlaybackFactory {
                 requiresTunnelingDecoder: Boolean
             ): MutableList<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> {
                 val all = androidx.media3.exoplayer.mediacodec.MediaCodecUtil.getDecoderInfos(
-                    mimeType, false, requiresTunnelingDecoder
+                    mimeType, requiresSecureDecoder, requiresTunnelingDecoder
                 )
                 if (com.dinsplayer.app.data.PlayerSettings.hwDecode) return all
                 val software = all.filter { it.softwareOnly }
@@ -236,8 +236,8 @@ object StreamPlaybackFactory {
         val defaultAndroidUa = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.60 Mobile Safari/537.36"
         // A User-Agent the user picked on purpose (including the DinsPlayer preset or any
         // string containing "ExoPlayer") must be honoured. Only blank/default falls back.
-        // Control characters would make OkHttp throw, so they are stripped.
-        val cleanUa = userAgent.filter { !it.isISOControl() }.trim()
+        // Restrict to RFC 7230 HTTP header character ranges so non-ASCII custom inputs never throw.
+        val cleanUa = sanitizeHeaderValue(userAgent)
         val finalUa = if (cleanUa.isNotBlank() && cleanUa != "EMPTY_UA") cleanUa else defaultAndroidUa
 
         val requestHeaders = buildMap<String, String> {
@@ -245,8 +245,8 @@ object StreamPlaybackFactory {
             // A "User-Agent:" line in custom headers wins, but replaces ours instead of
             // adding a second differently-cased key.
             headers.forEach { (rawKey, rawVal) ->
-                val cleanKey = rawKey.filter { !it.isISOControl() }.trim()
-                val cleanVal = rawVal.filter { !it.isISOControl() }.trim()
+                val cleanKey = sanitizeHeaderName(rawKey)
+                val cleanVal = sanitizeHeaderValue(rawVal)
                 if (cleanKey.isBlank()) return@forEach
                 if (cleanKey.equals("User-Agent", ignoreCase = true)) {
                     if (cleanVal.isNotBlank()) put("User-Agent", cleanVal)
@@ -273,21 +273,20 @@ object StreamPlaybackFactory {
         } catch (_: Exception) {}
 
         val hasDrm = finalDrmScheme != null && finalDrmLicense != null
-        var isDash = hasDrm ||
-            manifestType?.equals("mpd", ignoreCase = true) == true ||
-            manifestType?.contains("dash", ignoreCase = true) == true ||
-            sniffUrl.contains(".mpd", ignoreCase = true) ||
-            resolvedUrl.contains(".mpd", ignoreCase = true)
-        var isHls = !isDash && (
-            manifestType?.equals("hls", ignoreCase = true) == true ||
+        val explicitHls = manifestType?.equals("hls", ignoreCase = true) == true ||
             manifestType?.contains("m3u", ignoreCase = true) == true ||
             sniffUrl.contains(".m3u8", ignoreCase = true) ||
             resolvedUrl.contains(".m3u8", ignoreCase = true)
-        )
+        val explicitDash = manifestType?.equals("mpd", ignoreCase = true) == true ||
+            manifestType?.contains("dash", ignoreCase = true) == true ||
+            sniffUrl.contains(".mpd", ignoreCase = true) ||
+            resolvedUrl.contains(".mpd", ignoreCase = true)
+        var isDash = explicitDash || (hasDrm && !explicitHls)
+        var isHls = !isDash && explicitHls
 
         // Sniffing URL tanpa ekstensi (mis. Cloudflare Workers / reverse proxy)
         if (!hasDrm && !isDash && !isHls && manifestType.isNullOrBlank()) {
-            val lastSegment = resolvedUrl.substringAfterLast("/")
+            val lastSegment = resolvedUrl.substringBefore('?').substringBefore('#').substringAfterLast("/")
             val hasNoExt = !lastSegment.contains(".") || lastSegment.substringAfterLast(".").length > 6
             if (hasNoExt) {
                 try {
@@ -301,24 +300,27 @@ object StreamPlaybackFactory {
                         .url(resolvedUrl)
                         .addHeader("Range", "bytes=0-511")
                     requestHeaders.forEach { (k, v) -> sniffReqBuilder.header(k, v) }
-                    val sniffResp = sniffClient.newCall(sniffReqBuilder.build()).execute()
-                    val contentType = sniffResp.header("Content-Type") ?: ""
-                    val bodyPeek = try {
-                        sniffResp.body?.source()?.let { src ->
-                            src.request(512)
-                            src.buffer.snapshot().utf8()
-                        } ?: ""
-                    } catch (_: Exception) { "" }
-                    sniffResp.body?.close()
+                    val (contentType, bodyPeek) = sniffClient.newCall(sniffReqBuilder.build()).execute().use { sniffResp ->
+                        val ct = sniffResp.header("Content-Type") ?: ""
+                        val peek = try {
+                            sniffResp.body?.source()?.let { src ->
+                                src.request(512)
+                                src.buffer.snapshot().utf8()
+                            } ?: ""
+                        } catch (_: Exception) { "" }
+                        ct to peek
+                    }
 
+                    val trimmedPeek = bodyPeek.trimStart()
                     isDash = contentType.contains("dash", ignoreCase = true) ||
                         contentType.contains("mpd", ignoreCase = true) ||
-                        (bodyPeek.trimStart().startsWith("<?xml") && bodyPeek.contains("MPD", ignoreCase = true))
+                        trimmedPeek.startsWith("<MPD", ignoreCase = true) ||
+                        (trimmedPeek.startsWith("<?xml", ignoreCase = true) && bodyPeek.contains("MPD", ignoreCase = true))
                     isHls = !isDash && (
                         contentType.contains("mpegurl", ignoreCase = true) ||
                         contentType.contains("m3u", ignoreCase = true) ||
-                        bodyPeek.trimStart().startsWith("#EXTM3U") ||
-                        bodyPeek.trimStart().startsWith("#EXT-X-")
+                        trimmedPeek.startsWith("#EXTM3U", ignoreCase = true) ||
+                        trimmedPeek.startsWith("#EXT-X-", ignoreCase = true)
                     )
                 } catch (e: Exception) {
                     android.util.Log.w("StreamPlaybackFactory", "Content sniff skipped: ${e.message}")
@@ -400,6 +402,12 @@ object StreamPlaybackFactory {
         return BuiltMediaSource(mediaSource, formatStr, resolvedUrl)
     }
 
+    private fun sanitizeHeaderName(raw: String): String =
+        raw.filter { it.code in 0x21..0x7E }.trim()
+
+    private fun sanitizeHeaderValue(raw: String): String =
+        raw.filter { it == '\t' || it.code in 0x20..0x7E }.trim()
+
     private fun resolveApiDirectUrl(
         url: String,
         userAgent: String = "",
@@ -410,11 +418,19 @@ object StreamPlaybackFactory {
         if (action != "direct") return Triple(url, null, null)
 
         return try {
+            val safeUa = sanitizeHeaderValue(userAgent)
+                .takeIf { it.isNotBlank() && it != "EMPTY_UA" }
+                ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
             val reqBuilder = okhttp3.Request.Builder()
                 .url(url)
-                .header("User-Agent", userAgent.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36" })
-            headers["Origin"]?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Origin", it) }
-            headers["Referer"]?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Referer", it) }
+                .header("User-Agent", safeUa)
+            headers.forEach { (rawKey, rawVal) ->
+                val cleanKey = sanitizeHeaderName(rawKey)
+                val cleanVal = sanitizeHeaderValue(rawVal)
+                if (cleanKey.isNotBlank() && cleanVal.isNotBlank()) {
+                    reqBuilder.header(cleanKey, cleanVal)
+                }
+            }
 
             apiResolveClient.newCall(reqBuilder.build()).execute().use { response ->
                 val code = response.code

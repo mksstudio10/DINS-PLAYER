@@ -13,11 +13,13 @@ object StreamHistoryManager {
     private const val KEY_HISTORY = "history_list"
     private const val MAX_HISTORY_SIZE = 50
 
+    private val lock = Any()
+
     private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     }
 
-    fun getHistory(context: Context): List<StreamTestForm> {
+    fun getHistory(context: Context): List<StreamTestForm> = synchronized(lock) {
         val prefs = getPrefs(context)
         val jsonStr = prefs.getString(KEY_HISTORY, "[]") ?: "[]"
         val list = mutableListOf<StreamTestForm>()
@@ -45,20 +47,21 @@ object StreamHistoryManager {
         return list
     }
 
-    fun saveHistoryItem(context: Context, form: StreamTestForm) {
+    fun saveHistoryItem(context: Context, form: StreamTestForm) = synchronized(lock) {
         val list = getHistory(context).toMutableList()
-        // Hapus jika sudah ada URL yang sama agar dipindah ke atas
-        list.removeAll { it.url == form.url }
+        val normalizedUrl = form.url.trim()
+        list.removeAll { it.url.trim() == normalizedUrl }
         list.add(0, form)
-        if (list.size > MAX_HISTORY_SIZE) {
+        while (list.size > MAX_HISTORY_SIZE) {
             list.removeAt(list.lastIndex)
         }
         saveAll(context, list)
     }
 
-    fun removeHistoryItem(context: Context, form: StreamTestForm) {
+    fun removeHistoryItem(context: Context, form: StreamTestForm) = synchronized(lock) {
         val list = getHistory(context).toMutableList()
-        list.removeAll { it.url == form.url }
+        val normalizedUrl = form.url.trim()
+        list.removeAll { it.url.trim() == normalizedUrl }
         saveAll(context, list)
     }
 

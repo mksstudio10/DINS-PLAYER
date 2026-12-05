@@ -37,12 +37,20 @@ object PlayerSettings {
     @Volatile
     private var loaded = false
 
+    @Volatile
+    private var bufferDirty = false
+    @Volatile
+    private var hwDecodeDirty = false
+    @Volatile
+    private var audioSyncDirty = false
+
     fun preloadAsync(context: Context) {
         if (loaded) return
         val appCtx = context.applicationContext
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             load(appCtx)
             com.dinsplayer.app.core.player.Media3Manager.setAudioSyncMs(audioSyncMs)
+            com.dinsplayer.app.core.player.Media3Manager.applyBufferPresetIfIdle()
         }
     }
 
@@ -61,9 +69,9 @@ object PlayerSettings {
         try {
             runBlocking {
                 val p = context.applicationContext.settingsDataStore.data.first()
-                bufferPreset = p[KEY_BUFFER_SIZE] ?: BUFFER_32S
-                hwDecode = p[KEY_HW_DECODING] ?: true
-                audioSyncMs = (p[KEY_AUDIO_SYNC] ?: 0f).toLong()
+                if (!bufferDirty) bufferPreset = p[KEY_BUFFER_SIZE] ?: BUFFER_32S
+                if (!hwDecodeDirty) hwDecode = p[KEY_HW_DECODING] ?: true
+                if (!audioSyncDirty) audioSyncMs = (p[KEY_AUDIO_SYNC] ?: 0f).toLong()
             }
             loaded = true
         } catch (e: Exception) {
@@ -72,7 +80,19 @@ object PlayerSettings {
         }
     }
 
-    fun updateBuffer(preset: Int) { bufferPreset = preset }
-    fun updateHwDecode(enabled: Boolean) { hwDecode = enabled }
-    fun updateAudioSync(ms: Long) { audioSyncMs = ms }
+    fun updateBuffer(preset: Int) {
+        bufferDirty = true
+        bufferPreset = preset
+        com.dinsplayer.app.core.player.Media3Manager.applyBufferPresetIfIdle()
+    }
+
+    fun updateHwDecode(enabled: Boolean) {
+        hwDecodeDirty = true
+        hwDecode = enabled
+    }
+
+    fun updateAudioSync(ms: Long) {
+        audioSyncDirty = true
+        audioSyncMs = ms
+    }
 }

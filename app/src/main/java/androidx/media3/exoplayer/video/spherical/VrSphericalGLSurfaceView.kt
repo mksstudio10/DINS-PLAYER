@@ -21,7 +21,8 @@ fun SphericalGLSurfaceView.applyVrMode(mode: VrMode) {
         }
         VrMode.VR_SPLIT -> {
             setUseSensorRotation(true)
-            setDefaultStereoMode(C.STEREO_MODE_LEFT_RIGHT)
+            // Media3 treats stereoMode as input packing; mono keeps the whole 360 frame intact.
+            setDefaultStereoMode(C.STEREO_MODE_MONO)
         }
     }
 }

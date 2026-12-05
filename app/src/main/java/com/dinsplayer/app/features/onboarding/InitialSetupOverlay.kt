@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -117,9 +119,7 @@ internal fun InitialSetupOverlay(
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.78f))
                 .onPreviewKeyEvent { event ->
-                    if (event.type == KeyEventType.KeyDown &&
-                        (event.key == Key.Back || event.key == Key.Escape)
-                    ) {
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                         if (step > 0) step = 0 else onSkip()
                         true
                     } else {
@@ -228,15 +228,15 @@ internal fun InitialSetupOverlay(
                 HorizontalDivider(color = DividerColor, thickness = 0.8.dp)
 
                 // Sticky footer actions
-                Row(
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (step == 0) {
-                        Spacer(Modifier.weight(1f))
                         Button(
                             onClick = { step = 1 },
                             colors = ButtonDefaults.buttonColors(
@@ -272,8 +272,6 @@ internal fun InitialSetupOverlay(
                                 fontWeight = FontWeight.Medium,
                             )
                         }
-
-                        Spacer(Modifier.weight(1f))
 
                         val hasExistingPlaylists = playlistsLoaded && playlistCount > 0
                         if (!hasExistingPlaylists) {

@@ -63,6 +63,8 @@ internal object PlaylistProtection {
     private val _protectedKeys = MutableStateFlow<Set<String>>(emptySet())
     val protectedKeys: StateFlow<Set<String>> = _protectedKeys.asStateFlow()
 
+    // Prevents preloadAsync's initial DataStore merge from resurrecting a key unmarked mid-boot.
+    private val pendingUnmarks = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val persistMutex = Mutex()
 
@@ -129,8 +131,10 @@ internal object PlaylistProtection {
             runCatching {
                 persistMutex.withLock {
                     val saved = appCtx.settingsDataStore.data.first()[KEY_PROTECTED_PLAYLIST_KEYS] ?: emptySet()
-                    if (saved.isNotEmpty()) {
-                        _protectedKeys.update { it + saved }
+                    val filteredSaved = saved - pendingUnmarks
+                    pendingUnmarks.clear()
+                    if (filteredSaved.isNotEmpty()) {
+                        _protectedKeys.update { it + filteredSaved }
                     }
                     val merged = _protectedKeys.value
                     if (merged != saved) {
@@ -146,6 +150,7 @@ internal object PlaylistProtection {
     }
 
     fun markProtectedKey(context: Context?, key: String) {
+        pendingUnmarks.remove(key)
         var changed = false
         _protectedKeys.update { current ->
             if (key in current) current else {
@@ -157,6 +162,7 @@ internal object PlaylistProtection {
     }
 
     fun unmarkProtectedKey(context: Context?, key: String) {
+        pendingUnmarks.add(key)
         var changed = false
         _protectedKeys.update { current ->
             if (key !in current) current else {
@@ -200,7 +206,7 @@ internal object PlaylistProtection {
                 if (kind == WebPlaylistExtractor.PeekKind.WEB_EMBEDDED_M3U && hasMore) {
                     val m3uStart = WebPlaylistExtractor.findM3uStart(lastSnapshot)
                     if (m3uStart >= 0 && lastSnapshot.length - m3uStart < 512) {
-                        source.request(minOf(targetBytes + 4_096L, MAX_HTML_PEEK_BYTES))
+                        source.request(minOf(source.buffer.size + 4_096L, MAX_HTML_PEEK_BYTES + 8_192L))
                         return source.buffer.snapshot().utf8()
                     }
                 }
@@ -213,7 +219,7 @@ internal object PlaylistProtection {
             if (idx == HTML_PEEK_STEPS.lastIndex &&
                 lastSnapshot.takeLast(256).contains("#EXTM3U", ignoreCase = true)
             ) {
-                source.request(MAX_HTML_PEEK_BYTES + 4_096L)
+                source.request(minOf(source.buffer.size + 4_096L, MAX_HTML_PEEK_BYTES + 8_192L))
                 return source.buffer.snapshot().utf8()
             }
         }
@@ -328,10 +334,15 @@ internal object PlaylistProtection {
                 if (!response.isSuccessful) {
                     return XtreamProbeStep.TransportRejected("HTTP ${response.code}: Gagal akses panel")
                 }
-                val bodyStr = response.body?.string() ?: ""
+                val respBody = response.body
+                    ?: return XtreamProbeStep.TransportRejected("Respon server kosong.")
+                val bodyStr = BoundedIo.readText(respBody, 2_000_000L)
+                if (bodyStr.isBlank()) {
+                    return XtreamProbeStep.TransportRejected("Respon server kosong.")
+                }
                 val parsed = JSONTokener(bodyStr).nextValue()
-                if (parsed is JSONObject && parsed.has("user_info")) {
-                    val userInfo = parsed.getJSONObject("user_info")
+                val userInfo = (parsed as? JSONObject)?.optJSONObject("user_info")
+                if (userInfo != null) {
                     val auth = userInfo.optInt("auth", 1)
                     val status = userInfo.optString("status", "")
                     when {
@@ -341,7 +352,7 @@ internal object PlaylistProtection {
                         else -> XtreamProbeStep.AccountRejected("Akun tidak aktif (Status: $status)")
                     }
                 } else {
-                    XtreamProbeStep.AccountRejected("Respon server tidak valid atau otentikasi gagal.")
+                    XtreamProbeStep.TransportRejected("Respon server tidak valid atau diblokir.")
                 }
             }
         } catch (e: Exception) {

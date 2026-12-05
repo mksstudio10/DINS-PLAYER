@@ -116,11 +116,11 @@ fun PlayerScreen(
     var isLocked         by remember { mutableStateOf(false) }
     var showUnlock       by remember { mutableStateOf(false) }
     var lastInteractionTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var isScrubbing      by remember { mutableStateOf(false) }
     var seekAnimation    by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // Pair(isForward, text)
+    val latestIsPipMode  by androidx.compose.runtime.rememberUpdatedState(isPipMode)
 
-    // Entering PiP must drop the overlay, otherwise the translucent control layer is baked into
-    // the small window. Leaving PiP needs no branch: `isPipMode` is the source of truth, so the
-    // taps and gestures below come back on their own.
+    // Entering PiP must drop the overlay and exit VR GL surfaces so video never freezes on ON_PAUSE.
     LaunchedEffect(isPipMode) {
         if (isPipMode) {
             showControls = false
@@ -128,6 +128,9 @@ fun PlayerScreen(
             showSettings = false
             showVrDialog = false
             showServerDialog = false
+            if (currentVrMode != VrMode.NORMAL) {
+                currentVrMode = VrMode.NORMAL
+            }
         }
     }
 
@@ -529,10 +532,10 @@ fun PlayerScreen(
     }
 
     // Auto-hide controls or unlock button after 3.5 seconds of no interaction
-    LaunchedEffect(showControls, showUnlock, lastInteractionTime, showPlayerTutorial) {
-        if (showControls || showUnlock) {
+    LaunchedEffect(showControls, showUnlock, lastInteractionTime, showPlayerTutorial, isScrubbing) {
+        if ((showControls || showUnlock) && !isScrubbing) {
             delay(3500L)
-            if (!showSettings && !showChannelMenu && !showPlayerTutorial) {
+            if (!isScrubbing && !showSettings && !showChannelMenu && !showPlayerTutorial) {
                 showControls = false
                 showUnlock = false
             }
@@ -555,7 +558,7 @@ fun PlayerScreen(
                 val live = player.isCurrentMediaItemLive
                 isLive = live
                 duration = player.duration.coerceAtLeast(0L)
-                if (showControls && !live) {
+                if (showControls && !live && !isScrubbing) {
                     currentPosition = player.currentPosition.coerceAtLeast(0L)
                 }
             }
@@ -717,7 +720,7 @@ fun PlayerScreen(
                         lastInteractionTime = System.currentTimeMillis()
                         if (showChannelMenu) {
                             showChannelMenu = false
-                        } else if (!isPipMode) {
+                        } else if (!latestIsPipMode) {
                             if (isLocked) {
                                 showUnlock = !showUnlock
                             } else {
@@ -727,7 +730,7 @@ fun PlayerScreen(
                         }
                     },
                     onDoubleTap = { offset ->
-                        if (!isLocked && !showChannelMenu && !isPipMode) {
+                        if (!isLocked && !showChannelMenu && !latestIsPipMode) {
                             lastInteractionTime = System.currentTimeMillis()
                             val player = Media3Manager.getPlayer() ?: return@detectTapGestures
                             if (player.isCurrentMediaItemLive || player.duration == androidx.media3.common.C.TIME_UNSET) return@detectTapGestures
@@ -826,6 +829,19 @@ fun PlayerScreen(
                                     p.clearVideoSurface(surface)
                                 }
                             })
+                            setOnClickListener {
+                                lastInteractionTime = System.currentTimeMillis()
+                                if (showChannelMenu) {
+                                    showChannelMenu = false
+                                } else if (!latestIsPipMode) {
+                                    if (isLocked) {
+                                        showUnlock = !showUnlock
+                                    } else {
+                                        showControls = !showControls
+                                        if (showControls) showSettings = false
+                                    }
+                                }
+                            }
                             applyVrMode(currentVrMode)
                             sphericalViewRef = this
                         }
@@ -863,7 +879,7 @@ fun PlayerScreen(
                                 lastInteractionTime = System.currentTimeMillis()
                                 if (showChannelMenu) {
                                     showChannelMenu = false
-                                } else if (!isPipMode) {
+                                } else if (!latestIsPipMode) {
                                     if (isLocked) {
                                         showUnlock = !showUnlock
                                     } else {
@@ -882,6 +898,10 @@ fun PlayerScreen(
                         cinemaView.applyCinemaMode(currentVrMode)
                         cinemaView.updateVideoAspectRatio(videoWidth, videoHeight)
                     },
+                    onRelease = { cinemaView ->
+                        if (cinemaViewRef === cinemaView) cinemaViewRef = null
+                        cinemaView.onPause()
+                    },
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
@@ -892,8 +912,8 @@ fun PlayerScreen(
 
 
 
-        // VR Mode Split-Screen Center Divider (plus crosshair reticles in 360° sphere mode only)
-        if (currentVrMode == VrMode.VR_SPLIT) {
+        // VR Mode Split-Screen Center Divider (Cinema renders true dual viewports)
+        if (currentVrMode == VrMode.VR_SPLIT && renderSurface == VrRenderSurface.CINEMA_THEATER) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -1286,11 +1306,21 @@ fun PlayerScreen(
                             @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
                             Slider(
                                 value = shownFraction,
-                                onValueChange = { frac -> scrubFraction = frac },
+                                onValueChange = { frac ->
+                                    isScrubbing = true
+                                    lastInteractionTime = System.currentTimeMillis()
+                                    scrubFraction = frac
+                                },
                                 onValueChangeFinished = {
-                                    val targetFrac = scrubFraction ?: return@Slider
-                                    Media3Manager.getPlayer()?.seekTo((targetFrac * duration).toLong())
+                                    val targetFrac = scrubFraction
+                                    if (targetFrac != null) {
+                                        val targetMs = (targetFrac * duration).toLong()
+                                        currentPosition = targetMs
+                                        Media3Manager.getPlayer()?.seekTo(targetMs)
+                                    }
                                     scrubFraction = null
+                                    isScrubbing = false
+                                    lastInteractionTime = System.currentTimeMillis()
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -1696,13 +1726,23 @@ fun PlayerScreen(
                             ) {
                                 Icon(Icons.Filled.Settings, "Setelan", tint = Color.White, modifier = Modifier.size(iconSize))
                             }
-                            Spacer(Modifier.width(14.dp))
-                            AndroidView(
-                                factory = { context ->
-                                    MediaRouteButton(context).apply { CastButtonFactory.setUpMediaRouteButton(context, this) }
-                                },
-                                modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                            )
+                            val castAvailable = remember(context) {
+                                runCatching {
+                                    com.google.android.gms.cast.framework.CastContext.getSharedInstance(context)
+                                    true
+                                }.getOrDefault(false)
+                            }
+                            if (castAvailable) {
+                                Spacer(Modifier.width(14.dp))
+                                AndroidView(
+                                    factory = { ctx ->
+                                        MediaRouteButton(ctx).apply {
+                                            runCatching { CastButtonFactory.setUpMediaRouteButton(ctx, this) }
+                                        }
+                                    },
+                                    modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
+                                )
+                            }
                             Spacer(Modifier.width(14.dp))
                             IconButton(
                                 onClick = { activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE },
@@ -1726,6 +1766,7 @@ fun PlayerScreen(
                                     .size(48.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (showChannelMenu) activeMenuBg else pillBg)
+                                    .focusRequester(menuFocusRequester)
                                     .tvFocusRing(RoundedCornerShape(12.dp))
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.FormatListBulleted, "Menu", tint = if (showChannelMenu) AccentBlue else Color.White, modifier = Modifier.size(26.dp))
@@ -1752,7 +1793,12 @@ fun PlayerScreen(
                                 
                                 IconButton(
                                     onClick = { if (isPlaying) Media3Manager.pause() else Media3Manager.resume() },
-                                    modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)).background(pillBg).tvFocusRing(RoundedCornerShape(14.dp))
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(pillBg)
+                                        .focusRequester(playPauseFocusRequester)
+                                        .tvFocusRing(RoundedCornerShape(14.dp))
                                 ) {
                                     if (playerState is PlayerState.Loading) {
                                         CircularProgressIndicator(
@@ -1875,9 +1921,9 @@ fun PlayerScreen(
                             textTracks.forEach { g -> val grp = g.mediaTrackGroup; for (i in 0 until grp.length) textTrackList.add(Pair(Triple(grp, i, grp.getFormat(i)), g.isTrackSelected(i))) }
 
                             val currentParams = exoPlayer.trackSelectionParameters
-                            val hasVideoOverride = currentParams.overrides.keys.any { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
-                            val hasAudioOverride = currentParams.overrides.keys.any { it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO }
-                            val hasTextOverride = currentParams.overrides.keys.any { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
+                            val hasVideoOverride = videoTracks.any { currentParams.overrides.containsKey(it.mediaTrackGroup) }
+                            val hasAudioOverride = audioTracks.any { currentParams.overrides.containsKey(it.mediaTrackGroup) }
+                            val hasTextOverride = textTracks.any { currentParams.overrides.containsKey(it.mediaTrackGroup) }
                             val textDisabled = currentParams.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_TEXT)
 
                             val currentTabHasOptions = when (activeTab) {

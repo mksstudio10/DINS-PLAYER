@@ -23,9 +23,9 @@ internal object WebPlaylistExtractor {
             RegexOption.IGNORE_CASE,
         )
 
-    // Requires a tag name starting with a letter so channel names like "TV <3" remain intact.
+    // Possessive quantifiers avoid quadratic backtracking on unclosed tags with long whitespace.
     private val INLINE_TAG_REGEX =
-        Regex("""</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?/?>""")
+        Regex("""</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s++[^<>]*+)?/?>""")
 
     private val HTML_ENTITY_REGEX =
         Regex("""&(#x[0-9a-fA-F]+|#\d+|amp|quot|apos|lt|gt|nbsp);""", RegexOption.IGNORE_CASE)
@@ -43,41 +43,66 @@ internal object WebPlaylistExtractor {
         Regex("""</(?:body|html)\s*>|<(?:script|style|iframe)\b""", RegexOption.IGNORE_CASE)
 
     private val NON_M3U_HEADER_BOUNDARY_REGEX =
-        Regex("""</title\b|</head\b|<body\b""", RegexOption.IGNORE_CASE)
+        Regex("""</title\b|</head\b|<body\b|</script\b|</style\b""", RegexOption.IGNORE_CASE)
 
     private val TITLE_OR_META_LINE_REGEX =
         Regex("""</?title\b|<meta\b""", RegexOption.IGNORE_CASE)
 
+    private val IGNORED_HTML_BLOCK_REGEX =
+        Regex("""<(script|style|title)\b[^>]*>[\s\S]*?</\1\s*>""", RegexOption.IGNORE_CASE)
+
+    private fun lineSliceAround(text: String, idx: Int): String {
+        val lineStart = (text.lastIndexOf('\n', startIndex = idx).takeIf { it >= 0 } ?: -1) + 1
+        val lineEnd = text.indexOf('\n', startIndex = idx).takeIf { it >= 0 } ?: text.length
+        return text.substring(lineStart, lineEnd)
+    }
+
     fun looksLikeHtml(text: String): Boolean {
         val prefix = text.removePrefix("\uFEFF").trimStart().take(2048)
         if (prefix.isEmpty()) return false
+        val firstNonBlank = prefix.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        if (firstNonBlank.startsWith("#EXTM3U", ignoreCase = true) ||
+            firstNonBlank.startsWith("#EXTINF:", ignoreCase = true)
+        ) {
+            return false
+        }
         return prefix.startsWith('<') || HTML_MARKER_REGEX.containsMatchIn(prefix)
     }
 
     fun findM3uStart(text: String): Int {
-        val extinfIdx = text.indexOf("#EXTINF:", ignoreCase = true)
-        if (extinfIdx >= 0) {
-            val extm3uIdx = text.lastIndexOf("#EXTM3U", startIndex = extinfIdx, ignoreCase = true)
-            if (extm3uIdx >= 0) {
-                val gap = text.substring(extm3uIdx, extinfIdx)
-                if (!NON_M3U_HEADER_BOUNDARY_REGEX.containsMatchIn(gap)) {
-                    return extm3uIdx
+        val isHtml = looksLikeHtml(text)
+        val excluded = if (isHtml) IGNORED_HTML_BLOCK_REGEX.findAll(text).map { it.range }.toList() else emptyList()
+
+        var extinfSearchFrom = 0
+        while (extinfSearchFrom < text.length) {
+            val extinfIdx = text.indexOf("#EXTINF:", startIndex = extinfSearchFrom, ignoreCase = true)
+            if (extinfIdx < 0) break
+            val inExcluded = excluded.any { extinfIdx in it }
+            val inTitleOrMeta = isHtml && TITLE_OR_META_LINE_REGEX.containsMatchIn(lineSliceAround(text, extinfIdx))
+            if (!inExcluded && !inTitleOrMeta) {
+                val extm3uIdx = text.lastIndexOf("#EXTM3U", startIndex = extinfIdx, ignoreCase = true)
+                if (extm3uIdx >= 0) {
+                    val m3uInExcluded = excluded.any { extm3uIdx in it } ||
+                        (isHtml && TITLE_OR_META_LINE_REGEX.containsMatchIn(lineSliceAround(text, extm3uIdx)))
+                    val crossesExcluded = excluded.any { it.first >= extm3uIdx && it.last < extinfIdx }
+                    val gap = text.substring(extm3uIdx, extinfIdx)
+                    if (!m3uInExcluded && !crossesExcluded && !NON_M3U_HEADER_BOUNDARY_REGEX.containsMatchIn(gap)) {
+                        return extm3uIdx
+                    }
                 }
+                return extinfIdx
             }
-            return extinfIdx
+            extinfSearchFrom = extinfIdx + 8
         }
 
-        val isHtml = looksLikeHtml(text)
         var searchFrom = 0
         while (searchFrom < text.length) {
             val idx = text.indexOf("#EXTM3U", startIndex = searchFrom, ignoreCase = true)
             if (idx < 0) return -1
             if (!isHtml) return idx
 
-            val lineStart = (text.lastIndexOf('\n', startIndex = idx).takeIf { it >= 0 } ?: -1) + 1
-            val lineEnd = text.indexOf('\n', startIndex = idx).takeIf { it >= 0 } ?: text.length
-            val sameLine = text.substring(lineStart, lineEnd)
-            if (!TITLE_OR_META_LINE_REGEX.containsMatchIn(sameLine)) {
+            val inExcluded = excluded.any { idx in it }
+            if (!inExcluded && !TITLE_OR_META_LINE_REGEX.containsMatchIn(lineSliceAround(text, idx))) {
                 val cleanedTail = stripHtmlMarkup(text.substring(idx))
                 val hasUrl = cleanedTail.lineSequence().any {
                     SCHEME_URL_REGEX.containsMatchIn(it.trim())
@@ -127,12 +152,14 @@ internal object WebPlaylistExtractor {
 
     fun extractM3u(raw: String): String? {
         val clean = raw.removePrefix("\uFEFF")
+        val isHtml = looksLikeHtml(clean)
         val startIdx = findM3uStart(clean)
         if (startIdx < 0) return null
 
         val stripped = stripHtmlMarkup(clean.substring(startIdx))
         val kept = ArrayList<String>()
-        var hasChannelOrUrl = false
+        var hasUrl = false
+        var hasExtinf = false
 
         for (rawLine in stripped.lineSequence()) {
             val trimmed = rawLine.trim()
@@ -144,13 +171,15 @@ internal object WebPlaylistExtractor {
             val isUrl = !isDirective && SCHEME_URL_REGEX.containsMatchIn(decoded)
             if (isDirective || isUrl) {
                 kept.add(decoded)
-                if (!hasChannelOrUrl && (isUrl || decoded.startsWith("#EXTINF:", ignoreCase = true))) {
-                    hasChannelOrUrl = true
-                }
+                if (isUrl) hasUrl = true
+                if (decoded.startsWith("#EXTINF:", ignoreCase = true)) hasExtinf = true
             }
         }
 
-        return if (hasChannelOrUrl) kept.joinToString("\n") else null
+        // Require at least one playable URL when extracted from HTML so tutorial pages
+        // that merely quote #EXTINF: cannot verify as an empty playlist.
+        val valid = if (isHtml) hasUrl else (hasUrl || hasExtinf)
+        return if (valid) kept.joinToString("\n") else null
     }
 
     fun normalizeIfEmbedded(raw: String): String {
@@ -164,7 +193,7 @@ internal object WebPlaylistExtractor {
             firstNonBlank.startsWith("#EXTINF:", ignoreCase = true)
 
         if (startsLikeM3u) {
-            val tailWindow = if (clean.length < 16_384) clean else clean.substring(clean.length - 32_768)
+            val tailWindow = if (clean.length <= 32_768) clean else clean.substring(clean.length - 32_768)
             return if (INJECTED_FOOTER_REGEX.containsMatchIn(tailWindow)) {
                 extractM3u(clean) ?: clean
             } else {

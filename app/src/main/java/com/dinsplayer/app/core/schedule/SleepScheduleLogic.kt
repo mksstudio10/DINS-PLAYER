@@ -115,7 +115,7 @@ internal fun computeNextTriggerMillis(
         ScheduleMode.DAILY -> {
             var candidate = now.toLocalDate().atTime(safeHour, safeMinute).atZone(now.zone)
             if (!candidate.isAfter(now)) {
-                candidate = candidate.plusDays(1)
+                candidate = now.toLocalDate().plusDays(1).atTime(safeHour, safeMinute).atZone(now.zone)
             }
             candidate.toInstant().toEpochMilli()
         }

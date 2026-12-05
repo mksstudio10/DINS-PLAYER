@@ -112,7 +112,10 @@ fun BerandaScreen(
             else -> targetForm.drmScheme.name
         }
 
-        if (finalDrmUri != null && finalDrmUri.contains(":") && !finalDrmUri.startsWith("http")) {
+        val isHttpLicense = finalDrmUri?.let {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } == true
+        if (finalDrmUri != null && finalDrmUri.contains(":") && !isHttpLicense) {
             try {
                 val pairs = finalDrmUri.split(",").map { it.trim() }.filter { it.contains(":") }
                 val zeroKid64 = android.util.Base64.encodeToString(
@@ -134,11 +137,14 @@ fun BerandaScreen(
                         }
                     }
                 }
+                val isInlineClearKey = finalDrmUri.startsWith("data:", ignoreCase = true) ||
+                    (finalDrmUri.trimStart().startsWith("{") && finalDrmUri.contains("\"keys\"")) ||
+                    keysJsonList.isNotEmpty()
                 if (keysJsonList.isNotEmpty()) {
                     val json = """{"keys":[${keysJsonList.joinToString(",")}],"type":"temporary"}"""
                     finalDrmUri = "data:application/json,${java.net.URLEncoder.encode(json, "UTF-8")}"
                 }
-                if (targetForm.drmScheme == DrmSchemeOption.AUTO) {
+                if (targetForm.drmScheme == DrmSchemeOption.AUTO && isInlineClearKey) {
                     detectedScheme = "CLEARKEY"
                 }
             } catch (_: Exception) {}

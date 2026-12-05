@@ -23,6 +23,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstances++
+        applyScheduleWakeIfNeeded(intent)
 
         // WakeLock aman: Jaga layar tetap menyala selama Activity terbuka
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -57,7 +58,24 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyScheduleWakeIfNeeded(intent)
         PlaylistImport.extract(this, intent)?.let { pendingImport.value = it }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyScheduleWakeIfNeeded(intent: Intent?) {
+        if (intent?.getBooleanExtra(com.dinsplayer.app.core.schedule.SleepScheduleManager.EXTRA_WAKE_FROM_SCHEDULE, false) != true) {
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -75,5 +93,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private var activeInstances = 0
+
+        fun hasActiveInstance(): Boolean = activeInstances > 0
     }
 }

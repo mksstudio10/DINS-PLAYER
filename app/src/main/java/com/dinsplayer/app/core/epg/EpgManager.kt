@@ -25,7 +25,8 @@ import java.io.InputStream
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
-import java.text.SimpleDateFormat
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
@@ -140,8 +141,31 @@ object EpgManager {
     val urlStatuses: StateFlow<Map<String, EpgUrlStatus>> = _urlStatuses.asStateFlow()
 
     private val NON_ALPHANUMERIC_REGEX = Regex("[^a-zA-Z0-9]")
+    private val XMLTV_TIMESTAMP_REGEX =
+        Regex("""^(\d{14})(?:\.\d+)?(?:\s*([+-]\d{2}):?(\d{2})|\s*(Z|UTC))?$""", RegexOption.IGNORE_CASE)
+    private val XMLTV_DT_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyyMMddHHmmss Z", Locale.US)
     private val normCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val syncMutex = Mutex()
+
+    internal fun parseXmltvTimestamp(raw: String): Long {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return 0L
+        val match = XMLTV_TIMESTAMP_REGEX.matchEntire(trimmed) ?: return 0L
+        val digits = match.groupValues[1]
+        val offHours = match.groupValues[2]
+        val offMins = match.groupValues[3]
+        val offset = if (offHours.isNotEmpty() && offMins.isNotEmpty()) {
+            "$offHours$offMins"
+        } else {
+            "+0000"
+        }
+        return try {
+            OffsetDateTime.parse("$digits $offset", XMLTV_DT_FORMATTER).toInstant().toEpochMilli()
+        } catch (_: Exception) {
+            0L
+        }
+    }
 
     fun normalizeKey(raw: String): String {
         if (raw.isEmpty()) return ""
@@ -184,6 +208,7 @@ object EpgManager {
             return invalid
         }
 
+        val prevStatus = _urlStatuses.value[url] ?: EpgUrlStatus.Unknown
         setUrlStatus(url, EpgUrlStatus.Checking)
         val result = withContext(Dispatchers.IO) {
             try {
@@ -196,11 +221,9 @@ object EpgManager {
                     }
                     val bodyStream = response.body?.byteStream()
                         ?: return@withContext EpgUrlStatus.Error("${com.dinsplayer.app.core.i18n.S.epgEmptyResponse} (HTTP ${response.code})")
-                    val isGzip = url.endsWith(".gz", ignoreCase = true) ||
-                        "gzip".equals(response.header("Content-Encoding"), ignoreCase = true)
 
                     val snippet = bodyStream.use { rawStream ->
-                        readHeaderSnippet(rawStream, isGzip)
+                        readHeaderSnippet(rawStream)
                     }
 
                     if (EpgUrlValidator.looksLikeXmltvHeader(snippet)) {
@@ -213,6 +236,7 @@ object EpgManager {
                     }
                 }
             } catch (ce: CancellationException) {
+                setUrlStatus(url, if (prevStatus == EpgUrlStatus.Checking) EpgUrlStatus.Unknown else prevStatus)
                 throw ce
             } catch (e: Exception) {
                 Log.w(TAG, "Check URL failed: $url", e)
@@ -233,18 +257,24 @@ object EpgManager {
         }
     }
 
-    private fun readHeaderSnippet(rawStream: InputStream, expectGzip: Boolean): String {
-        val buffered = java.io.BufferedInputStream(rawStream, CHECK_SNIPPET_BYTES)
+    private fun hasGzipMagic(buffered: java.io.BufferedInputStream): Boolean {
         buffered.mark(4)
         val magic = ByteArray(2)
-        val readMagic = buffered.read(magic)
+        var total = 0
+        while (total < magic.size) {
+            val n = buffered.read(magic, total, magic.size - total)
+            if (n < 0) break
+            total += n
+        }
         buffered.reset()
-
-        val hasGzipMagic = readMagic == 2 &&
+        return total == 2 &&
             (magic[0].toInt() and 0xFF) == 0x1F &&
             (magic[1].toInt() and 0xFF) == 0x8B
+    }
 
-        val baseStream = if (expectGzip && hasGzipMagic || hasGzipMagic) {
+    private fun readHeaderSnippet(rawStream: InputStream): String {
+        val buffered = java.io.BufferedInputStream(rawStream, CHECK_SNIPPET_BYTES)
+        val baseStream = if (hasGzipMagic(buffered)) {
             java.util.zip.GZIPInputStream(buffered)
         } else {
             buffered
@@ -265,13 +295,13 @@ object EpgManager {
     }
 
     suspend fun syncEpgs(urls: Set<String>) {
-        if (urls.isEmpty()) {
-            _epgData.value = emptyMap()
-            _normalizedIndex.value = emptyMap()
-            _urlStatuses.value = emptyMap()
-            return
-        }
         syncMutex.withLock {
+            if (urls.isEmpty()) {
+                _epgData.value = emptyMap()
+                _normalizedIndex.value = emptyMap()
+                _urlStatuses.value = emptyMap()
+                return
+            }
             _isLoading.value = true
             _urlStatuses.update { existing -> existing.filterKeys { it in urls } }
 
@@ -285,6 +315,7 @@ object EpgManager {
 
                     for (url in urls) {
                         coroutineContext.ensureActive()
+                        val prevStatus = _urlStatuses.value[url] ?: EpgUrlStatus.Unknown
                         setUrlStatus(url, EpgUrlStatus.Checking)
                         try {
                             Log.i(TAG, "Downloading EPG from $url")
@@ -297,17 +328,11 @@ object EpgManager {
                                 var programCount = 0
                                 response.body?.byteStream()?.use { rawStream ->
                                     val buffered = java.io.BufferedInputStream(rawStream, 16 * 1024)
-                                    buffered.mark(4)
-                                    val magic = ByteArray(2)
-                                    val readMagic = buffered.read(magic)
-                                    buffered.reset()
-                                    val hasGzipMagic = readMagic == 2 &&
-                                        (magic[0].toInt() and 0xFF) == 0x1F &&
-                                        (magic[1].toInt() and 0xFF) == 0x8B
-                                    val isGzip = hasGzipMagic ||
-                                        url.endsWith(".gz", ignoreCase = true) ||
-                                        "gzip".equals(response.header("Content-Encoding"), ignoreCase = true)
-                                    val stream = if (isGzip) java.util.zip.GZIPInputStream(buffered) else buffered
+                                    val stream = if (hasGzipMagic(buffered)) {
+                                        java.util.zip.GZIPInputStream(buffered)
+                                    } else {
+                                        buffered
+                                    }
                                     stream.use { inputStream ->
                                         val factory = XmlPullParserFactory.newInstance()
                                         factory.isNamespaceAware = true
@@ -321,9 +346,6 @@ object EpgManager {
                                         var currentTitle = ""
                                         var eventCount = 0
 
-                                        val dateFormat = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.ENGLISH)
-                                        val altDateFormat = SimpleDateFormat("yyyyMMddHHmmss", Locale.ENGLISH)
-
                                         while (eventType != XmlPullParser.END_DOCUMENT) {
                                             if (++eventCount % 500 == 0) coroutineContext.ensureActive()
                                             when (eventType) {
@@ -334,21 +356,8 @@ object EpgManager {
                                                             val startStr = parser.getAttributeValue(null, "start") ?: ""
                                                             val stopStr = parser.getAttributeValue(null, "stop") ?: ""
 
-                                                            try {
-                                                                currentStart = if (startStr.contains("+") || startStr.contains("-")) {
-                                                                    dateFormat.parse(startStr)?.time ?: 0L
-                                                                } else {
-                                                                    altDateFormat.parse(startStr)?.time ?: 0L
-                                                                }
-                                                                currentStop = if (stopStr.contains("+") || stopStr.contains("-")) {
-                                                                    dateFormat.parse(stopStr)?.time ?: 0L
-                                                                } else {
-                                                                    altDateFormat.parse(stopStr)?.time ?: 0L
-                                                                }
-                                                            } catch (_: Exception) {
-                                                                currentStart = 0L
-                                                                currentStop = 0L
-                                                            }
+                                                            currentStart = parseXmltvTimestamp(startStr)
+                                                            currentStop = parseXmltvTimestamp(stopStr)
 
                                                             currentTitle = ""
                                                         }
@@ -383,6 +392,7 @@ object EpgManager {
                                 }
                             }
                         } catch (ce: CancellationException) {
+                            setUrlStatus(url, if (prevStatus == EpgUrlStatus.Checking) EpgUrlStatus.Unknown else prevStatus)
                             throw ce
                         } catch (e: Exception) {
                             Log.e(TAG, "Error syncing EPG from $url", e)
@@ -390,10 +400,10 @@ object EpgManager {
                         }
                     }
 
-                    // Sort programmes by start time, then publish normalizedIndex BEFORE epgData so
-                    // UI readers recomposing on epgData already see the matching lookup keys.
+                    // Sort and deduplicate overlapping feeds, publishing normalizedIndex BEFORE epgData
+                    // so UI readers recomposing on epgData already see the matching lookup keys.
                     val finalData = combinedData.mapValues { entry ->
-                        entry.value.sortedBy { it.startMillis }
+                        entry.value.sortedBy { it.startMillis }.distinctBy { it.startMillis to it.stopMillis }
                     }
                     _normalizedIndex.value = finalData.keys.associateBy { key -> normalizeKey(key) }
                     _epgData.value = finalData
@@ -440,7 +450,17 @@ object EpgManager {
         val idx = findCurrentProgramIndex(programs, nowMillis)
         if (idx < 0) return null to null
         val curr = programs[idx]
-        val nxt = if (idx + 1 < programs.size) programs[idx + 1] else null
+        var nxt: EpgProgram? = null
+        for (i in idx + 1 until programs.size) {
+            val candidate = programs[i]
+            val startsAfterNowOrCurrent = candidate.startMillis > nowMillis ||
+                (curr.stopMillis > 0L && candidate.startMillis >= curr.stopMillis)
+            val hasNotEnded = candidate.stopMillis == 0L || candidate.stopMillis > nowMillis
+            if (startsAfterNowOrCurrent && hasNotEnded) {
+                nxt = candidate
+                break
+            }
+        }
         return curr to nxt
     }
 

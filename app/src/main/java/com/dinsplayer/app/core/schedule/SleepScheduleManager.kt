@@ -54,6 +54,7 @@ internal object SleepScheduleManager {
     const val ACTION_SLEEP_FIRE = "com.dinsplayer.app.action.SLEEP_FIRE"
     const val ACTION_SCHEDULE_ON = "com.dinsplayer.app.action.SCHEDULE_ON"
     const val ACTION_SCHEDULE_OFF = "com.dinsplayer.app.action.SCHEDULE_OFF"
+    const val EXTRA_WAKE_FROM_SCHEDULE = "extra_wake_from_schedule"
 
     private const val REQ_SLEEP = 7101
     private const val REQ_ON = 7102
@@ -139,6 +140,7 @@ internal object SleepScheduleManager {
         context: Context,
         type: ScheduleType,
         config: PowerScheduleConfig,
+        anchorNow: ZonedDateTime = ZonedDateTime.now(),
     ): Long? = scheduleMutex.withLock {
         val appCtx = context.applicationContext
         val key = if (type == ScheduleType.POWER_ON) KEY_SCHEDULE_ON_RAW else KEY_SCHEDULE_OFF_RAW
@@ -149,7 +151,7 @@ internal object SleepScheduleManager {
             prefs[key] = config.serialize()
         }
 
-        val nextTrigger = computeNextTriggerMillis(config, ZonedDateTime.now())
+        val nextTrigger = computeNextTriggerMillis(config, anchorNow)
         if (nextTrigger != null) {
             scheduleAlarm(appCtx, reqCode, action, nextTrigger)
         } else {
@@ -255,6 +257,7 @@ internal object SleepScheduleManager {
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             )
+            putExtra(EXTRA_WAKE_FROM_SCHEDULE, true)
         }
 
         val launched = withContext(Dispatchers.Main.immediate) {
@@ -263,7 +266,7 @@ internal object SleepScheduleManager {
                 .isSuccess
         }
 
-        if (!launched || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !canDrawOverlays(appCtx))) {
+        if (!launched || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             postPowerOnNotification(appCtx, launchIntent)
         }
     }
@@ -293,17 +296,23 @@ internal object SleepScheduleManager {
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val notification = NotificationCompat.Builder(context, NOTIF_CHANNEL_ID)
+            val allowFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                nm?.canUseFullScreenIntent() == true
+            } else {
+                true
+            }
+            val builder = NotificationCompat.Builder(context, NOTIF_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_dins_logo)
                 .setContentTitle(S.sleepSchedule.scheduleOnNotifTitle)
                 .setContentText(S.sleepSchedule.scheduleOnNotifBody)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)
-                .setFullScreenIntent(contentPending, true)
                 .setContentIntent(contentPending)
-                .build()
-            NotificationManagerCompat.from(context).notify(NOTIF_ID_SCHEDULE_ON, notification)
+            if (allowFullScreen) {
+                builder.setFullScreenIntent(contentPending, true)
+            }
+            NotificationManagerCompat.from(context).notify(NOTIF_ID_SCHEDULE_ON, builder.build())
         }.onFailure {
             Log.w(TAG, "Failed to post power-on notification: ${it.message}")
         }

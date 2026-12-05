@@ -105,7 +105,8 @@ object M3uParser {
         val playlist = playlist.copy(source = playlist.source.trim())
 
         when {
-            playlist.source.startsWith("http://") || playlist.source.startsWith("https://") -> {
+            playlist.source.startsWith("http://", ignoreCase = true) ||
+                playlist.source.startsWith("https://", ignoreCase = true) -> {
                 onProgress("Mengunduh playlist dari URL...")
                 val customUa = playlist.userAgent?.trim()?.takeIf { it.isNotBlank() && it != "EMPTY_UA" }
                 val result = fetchWithFallback(playlist.source, customUa)
@@ -120,7 +121,7 @@ object M3uParser {
                 // The premium agent only unlocks the download; it must not be copied onto channels.
                 fallbackUa = result.second.takeIf { it.isNotBlank() && !usedPremium }
             }
-            playlist.source.startsWith("content://") -> {
+            playlist.source.startsWith("content://", ignoreCase = true) -> {
                 onProgress("Membaca file playlist...")
                 val ctx = context ?: throw Exception("Konteks aplikasi diperlukan untuk membaca file lokal.")
                 val uri = android.net.Uri.parse(playlist.source)
@@ -134,9 +135,13 @@ object M3uParser {
                     )
                 }
             }
-            playlist.source.startsWith("file://") || playlist.source.startsWith("/") -> {
+            playlist.source.startsWith("file://", ignoreCase = true) || playlist.source.startsWith("/") -> {
                 onProgress("Membaca file playlist...")
-                val path = playlist.source.removePrefix("file://")
+                val path = if (playlist.source.startsWith("file://", ignoreCase = true)) {
+                    android.net.Uri.parse(playlist.source).path ?: playlist.source.substring(7)
+                } else {
+                    playlist.source
+                }
                 val file = java.io.File(path)
                 if (!file.exists() || !file.canRead()) {
                     throw Exception("File tidak ditemukan atau tidak dapat dibaca: $path")
@@ -315,11 +320,22 @@ object M3uParser {
         val parseAndApplyLicenseKey: (String) -> Unit = { rawKey ->
             val key = rawKey.trim()
             val writeToCurrent = currentName != null && pendingSources.isEmpty()
-            if (key.startsWith("http", ignoreCase = true)) {
+            val isInlineClearKeyJson = key.startsWith("{") && key.contains("\"keys\"")
+            if (key.startsWith("http://", ignoreCase = true) ||
+                key.startsWith("https://", ignoreCase = true)
+            ) {
                 if (writeToCurrent) {
                     drmLicenseUri = key
                 } else {
                     pendingDrmLicenseUri = key
+                }
+            } else if (key.startsWith("data:", ignoreCase = true) || isInlineClearKeyJson) {
+                if (writeToCurrent) {
+                    drmLicenseUri = key
+                    if (drmScheme.isNullOrBlank()) drmScheme = "clearkey"
+                } else {
+                    pendingDrmLicenseUri = key
+                    if (pendingDrmScheme.isNullOrBlank()) pendingDrmScheme = "clearkey"
                 }
             } else if (key.contains(":")) {
                 if (writeToCurrent) {
@@ -412,6 +428,7 @@ object M3uParser {
 
         var lineCount = 0
         var charsRead = 0L
+        var inHtmlIgnoredBlock = false
         var line = reader.readLine()
         
         while (line != null) {
@@ -430,6 +447,22 @@ object M3uParser {
 
             val trimmed = line.trim()
             if (trimmed.isEmpty()) {
+                line = reader.readLine()
+                continue
+            }
+            if (inHtmlIgnoredBlock) {
+                if (trimmed.contains("</script>", ignoreCase = true) ||
+                    trimmed.contains("</style>", ignoreCase = true)
+                ) {
+                    inHtmlIgnoredBlock = false
+                }
+                line = reader.readLine()
+                continue
+            }
+            if ((trimmed.startsWith("<script", ignoreCase = true) && !trimmed.contains("</script>", ignoreCase = true)) ||
+                (trimmed.startsWith("<style", ignoreCase = true) && !trimmed.contains("</style>", ignoreCase = true))
+            ) {
+                inHtmlIgnoredBlock = true
                 line = reader.readLine()
                 continue
             }
@@ -530,12 +563,20 @@ object M3uParser {
                     val rawHeaders = trimmed.substringAfter("=").trim()
                     val writeToCurrent = currentName != null && pendingSources.isEmpty()
                     // Format: Referer=https://...&Origin=https://...&User-Agent=...
-                    val pairs = rawHeaders.split("&")
+                    val pairs = rawHeaders.split(PIPE_HEADER_SPLIT)
                     for (pair in pairs) {
                         if (pair.contains("=")) {
                             val k = pair.substringBefore("=").trim().lowercase()
                             val rawV = pair.substringAfter("=").trim()
-                            val v = try { java.net.URLDecoder.decode(rawV, "UTF-8") } catch (e: Exception) { rawV }
+                            val v = if ('%' in rawV) {
+                                try {
+                                    java.net.URLDecoder.decode(rawV.replace("+", "%2B"), "UTF-8")
+                                } catch (e: Exception) {
+                                    rawV
+                                }
+                            } else {
+                                rawV
+                            }
                             when (k) {
                                 "referer", "referrer" -> if (writeToCurrent) referer = v else pendingReferer = v
                                 "origin" -> if (writeToCurrent) origin = v else pendingOrigin = v
@@ -584,7 +625,10 @@ object M3uParser {
                         }
                     }
                 }
-                !trimmed.startsWith("#") && !trimmed.startsWith("<") && !trimmed.startsWith("-->") -> {
+                !trimmed.startsWith("#") &&
+                    !trimmed.startsWith("<") &&
+                    !trimmed.startsWith("-->") &&
+                    (trimmed.contains("://") || trimmed.startsWith("/")) -> {
                     // Parse pipe-suffix headers (e.g. "url|Referer=...|User-Agent=...|Origin=...")
                     // Kept local to this URL so URL 1's pipe headers never leak onto backup URL 2.
                     val (cleanUrl, pipeHeaders) = splitPipeSuffix(trimmed)

@@ -46,6 +46,8 @@ internal class CinemaGLSurfaceView(context: Context) : GLSurfaceView(context) {
     // Written on the main thread, read on the GL thread every frame.
     @Volatile
     private var currentMode: VrMode = VrMode.TOUCH
+    @Volatile
+    private var detached = false
     private var sensorRegistered = false
     private var isResumed = false
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -248,12 +250,14 @@ internal class CinemaGLSurfaceView(context: Context) : GLSurfaceView(context) {
     }
 
     override fun onAttachedToWindow() {
+        detached = false
         super.onAttachedToWindow()
         isResumed = true
         updateSensorRegistration()
     }
 
     override fun onDetachedFromWindow() {
+        detached = true
         isResumed = false
         unregisterSensor()
         val activeSurface = renderer.currentVideoSurface()
@@ -479,6 +483,12 @@ internal class CinemaGLSurfaceView(context: Context) : GLSurfaceView(context) {
             val surface = Surface(st)
             var staleSurface: Surface? = null
             synchronized(surfaceLock) {
+                if (detached) {
+                    st.setOnFrameAvailableListener(null)
+                    runCatching { surface.release() }
+                    runCatching { st.release() }
+                    return
+                }
                 // A recreated EGL context lands here again. The previous surface belongs to the
                 // dead context; tell the player to drop it before it is released.
                 staleSurface = videoSurface
@@ -495,6 +505,19 @@ internal class CinemaGLSurfaceView(context: Context) : GLSurfaceView(context) {
                 if (stale != null) {
                     onSurfaceDestroyedCb?.invoke(stale)
                     stale.release()
+                }
+                if (detached) {
+                    synchronized(surfaceLock) {
+                        if (videoSurface === surface) {
+                            videoSurface = null
+                            surfaceTexture = null
+                            released = true
+                        }
+                    }
+                    runCatching { st.setOnFrameAvailableListener(null) }
+                    runCatching { surface.release() }
+                    runCatching { st.release() }
+                    return@post
                 }
                 onSurfaceCreatedCb?.invoke(surface)
             }

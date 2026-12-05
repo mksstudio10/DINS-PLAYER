@@ -54,5 +54,13 @@ class UserAgentsTest {
         assertEquals(UserAgents.GLOBAL_1, full.first())
         assertEquals(UserAgents.GLOBAL_1, nonPrem.first())
     }
+
+    @Test
+    fun paddedPremiumUaIsDetectedAndExcludedFromNonPremiumChain() {
+        val padded = "  $expectedPremium \t"
+        assertTrue(UserAgents.isPremium(padded))
+        val nonPrem = UserAgents.nonPremiumFetchChain(preferred = padded, legacy = listOf(padded))
+        assertTrue(nonPrem.none { UserAgents.isPremium(it) })
+    }
 }
 

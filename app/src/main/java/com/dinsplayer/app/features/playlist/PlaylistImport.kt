@@ -40,11 +40,15 @@ object PlaylistImport {
         if (text.isEmpty()) return null
 
         // Pasted playlist content: park it in a file so it follows the same path as a picked file.
-        if (text.contains("#EXTM3U") || text.contains("#EXTINF:")) {
-            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
-            val file = File(dir, "shared_playlist_${System.currentTimeMillis()}.m3u")
-            file.writeText(text, Charsets.UTF_8)
-            return Uri.fromFile(file)
+        if (text.contains("#EXTM3U", ignoreCase = true) || text.contains("#EXTINF:", ignoreCase = true)) {
+            return runCatching {
+                val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 24L * 3_600_000L
+                dir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+                val file = File(dir, "shared_playlist_${System.currentTimeMillis()}.m3u")
+                file.writeText(text, Charsets.UTF_8)
+                Uri.fromFile(file)
+            }.getOrNull()
         }
 
         // A shared link, possibly with a caption around it.

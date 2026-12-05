@@ -85,6 +85,9 @@ object Media3Manager {
     private var baseDrmProvider: androidx.media3.exoplayer.drm.DrmSessionManagerProvider? = null
     private var baseRetryPolicy: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy? = null
     private var appContext: android.content.Context? = null
+    private var activeBufferPreset: Int = -1
+    @Volatile
+    private var attachedPlaySequence: Long = 0L
 
     private val mainHandler: Handler by lazy(LazyThreadSafetyMode.NONE) {
         Handler(Looper.getMainLooper())
@@ -137,7 +140,8 @@ object Media3Manager {
         this.baseOkHttpClient = okHttpClient
         this.baseDrmProvider = StreamPlaybackFactory.createDrmProvider(okHttpClient)
 
-        val maxBufferMs = when (com.dinsplayer.app.data.PlayerSettings.bufferPreset) {
+        activeBufferPreset = com.dinsplayer.app.data.PlayerSettings.bufferPreset
+        val maxBufferMs = when (activeBufferPreset) {
             com.dinsplayer.app.data.PlayerSettings.BUFFER_16S -> 16_000
             com.dinsplayer.app.data.PlayerSettings.BUFFER_64S -> 64_000
             else -> 32_000
@@ -163,6 +167,7 @@ object Media3Manager {
 
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (attachedPlaySequence != playSequence.get()) return
                         if (playbackState == Player.STATE_IDLE &&
                             (player?.playerError != null || pendingFallbackRunnable != null)
                         ) {
@@ -181,7 +186,7 @@ object Media3Manager {
                             Player.STATE_READY -> if (playWhenReady) PlayerState.Playing else PlayerState.Paused
                             Player.STATE_ENDED -> {
                                 val p = player
-                                if (p != null && (p.isCurrentMediaItemLive || p.duration == androidx.media3.common.C.TIME_UNSET)) {
+                                if (p != null && p.mediaItemCount > 0 && p.isCurrentMediaItemLive) {
                                     p.seekToDefaultPosition()
                                     p.prepare()
                                     p.play()
@@ -195,6 +200,7 @@ object Media3Manager {
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (attachedPlaySequence != playSequence.get()) return
                         if (playbackState == Player.STATE_READY) {
                             _state.value = if (isPlaying) PlayerState.Playing else PlayerState.Paused
                         }
@@ -214,6 +220,8 @@ object Media3Manager {
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        val errSeq = attachedPlaySequence
+                        if (errSeq != playSequence.get()) return
                         val cause = error.cause?.message ?: ""
                         val httpEx = error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
                         val httpCode = httpEx?.responseCode ?: 0
@@ -231,7 +239,7 @@ object Media3Manager {
                             }
                             return
                         }
-                        handleSourceFailure(error.errorCode, detail, playSequence.get())
+                        handleSourceFailure(error.errorCode, detail, errSeq)
                     }
                 })
             }
@@ -270,25 +278,26 @@ object Media3Manager {
         startIndex: Int = 0,
         extraHeaders: Map<String, String> = emptyMap(),
     ) {
-        if (sources.isEmpty() || player == null) return
-        val currentSeq = playSequence.incrementAndGet()
+        val p = player ?: return
+        if (sources.isEmpty()) return
         cancelPendingTimers()
+        // Clear previous channel's track overrides so quality/audio/subtitle picks never leak.
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverrides().build()
         _streamSources.value = sources
         _currentTitle.value = title
         currentBaseHeaders = extraHeaders
         drmRetryCount = 0
         _fallbackStatus.value = ""
-        startSource(startIndex.coerceIn(0, sources.lastIndex), currentSeq)
+        startSource(startIndex.coerceIn(0, sources.lastIndex))
     }
 
     fun switchSource(index: Int) {
         val sources = _streamSources.value
         if (player == null || index !in sources.indices) return
-        val currentSeq = playSequence.incrementAndGet()
         cancelPendingTimers()
         drmRetryCount = 0
         _fallbackStatus.value = ""
-        startSource(index, currentSeq)
+        startSource(index)
     }
 
     fun retryCurrentChannel() {
@@ -309,10 +318,11 @@ object Media3Manager {
         }
     }
 
-    private fun startSource(index: Int, seq: Long) {
+    private fun startSource(index: Int) {
         val p = player ?: return
         val sources = _streamSources.value
         val source = sources.getOrNull(index) ?: return
+        val seq = playSequence.incrementAndGet()
 
         _currentSourceIndex.value = index
         _state.value = PlayerState.Loading
@@ -363,6 +373,7 @@ object Media3Manager {
                 mainHandler.post {
                     if (seq != playSequence.get()) return@post
                     _streamFormat.value = built.streamFormat
+                    attachedPlaySequence = seq
                     p.setMediaSource(built.mediaSource)
                     p.prepare()
                     p.playWhenReady = true
@@ -426,7 +437,7 @@ object Media3Manager {
                 )
                 val retryRunnable = Runnable {
                     if (seq != playSequence.get()) return@Runnable
-                    startSource(curIdx, seq)
+                    startSource(curIdx)
                 }
                 pendingFallbackRunnable = retryRunnable
                 mainHandler.postDelayed(retryRunnable, 1500L)
@@ -438,7 +449,7 @@ object Media3Manager {
                 _fallbackStatus.value = strings.fmtSwitchingBackupServer(curIdx + 1, nextIdx + 1)
                 val switchRunnable = Runnable {
                     if (seq != playSequence.get()) return@Runnable
-                    startSource(nextIdx, seq)
+                    startSource(nextIdx)
                 }
                 // Assign before p.stop() so its synchronous STATE_IDLE callback does not flash Idle.
                 pendingFallbackRunnable = switchRunnable
@@ -446,6 +457,7 @@ object Media3Manager {
                 mainHandler.postDelayed(switchRunnable, 1200L)
             }
             FallbackAction.FAIL_ALL -> {
+                playSequence.incrementAndGet()
                 _fallbackStatus.value = ""
                 _state.value = PlayerState.Error(
                     if (sources.size > 1) "${strings.allServersFailed}\n($detail)" else detail
@@ -491,8 +503,21 @@ object Media3Manager {
         // converges on the new offset without re-preparing the stream.
     }
 
+    /** Rebuilds the idle ExoPlayer so updated buffer presets apply without an app restart. */
+    fun applyBufferPresetIfIdle() {
+        mainHandler.post {
+            val ctx = appContext ?: return@post
+            if (player == null) return@post
+            if (activeBufferPreset == com.dinsplayer.app.data.PlayerSettings.bufferPreset) return@post
+            if (_state.value != PlayerState.Idle || PlayerService.isRunning) return@post
+            release()
+            init(ctx)
+        }
+    }
+
     fun release() {
         playSequence.incrementAndGet()
+        attachedPlaySequence = 0L
         cancelPendingTimers()
         player?.release()
         player = null
@@ -500,6 +525,7 @@ object Media3Manager {
         baseDrmProvider = null
         baseRetryPolicy = null
         appContext = null
+        activeBufferPreset = -1
         _streamSources.value = emptyList()
         _currentSourceIndex.value = 0
         _fallbackStatus.value = ""

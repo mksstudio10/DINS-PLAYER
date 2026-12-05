@@ -642,18 +642,19 @@ fun MultiStreamScreen(
         }
 
         // Keep mounted so AnimatedVisibility slide/fade transitions play smoothly
+        val targetSlot = channelPickerSlot ?: lastPickerSlot
         PlayerChannelMenu(
             visible = channelPickerSlot != null,
             channels = allChannels,
-            activeChannelId = slots.getOrNull(lastPickerSlot)?.channel?.id ?: "",
+            activeChannelId = slots.getOrNull(targetSlot)?.channel?.id ?: "",
             isLandscape = isLandscape,
-            headerLabel = com.dinsplayer.app.core.i18n.S.fmtPickSlot(lastPickerSlot + 1),
+            headerLabel = com.dinsplayer.app.core.i18n.S.fmtPickSlot(targetSlot + 1),
             onChannelClick = { ch ->
-                MultiStreamManager.playChannel(lastPickerSlot, ch)
+                MultiStreamManager.playChannel(targetSlot, ch)
                 if (MultiStreamManager.activeAudioSlotIndex.value == null) {
-                    MultiStreamManager.selectAudioSlot(lastPickerSlot)
+                    MultiStreamManager.selectAudioSlot(targetSlot)
                 }
-                selectedSlotIndex = lastPickerSlot
+                selectedSlotIndex = targetSlot
                 channelPickerSlot = null
                 showHudBriefly()
             },
@@ -822,12 +823,11 @@ fun StreamTile(
                     )
                 }
                 else -> {
-                    // key() memaksa Compose membuat ulang PlayerTileView saat channel berganti slot
-                    // agar update-block selalu memperbarui playerView.player setelah swapSlots()
-                    key(channel.id) {
+                    val slotPlayer = MultiStreamManager.getPlayer(slotIndex)
+                    // key() ensures PlayerTileView rebinds whenever channel or ExoPlayer changes on swap.
+                    key(channel.id, slotPlayer) {
                         PlayerTileView(
-                            slotIndex = slotIndex,
-                            channelId = channel.id,
+                            player = slotPlayer,
                             resizeMode = slotState.resizeMode,
                         )
                     }
@@ -954,8 +954,7 @@ private fun TileMicroTag(label: String, accent: Boolean) {
 
 @Composable
 private fun PlayerTileView(
-    slotIndex: Int,
-    channelId: String,
+    player: androidx.media3.exoplayer.ExoPlayer?,
     resizeMode: Int,
 ) {
     AndroidView(
@@ -968,11 +967,8 @@ private fun PlayerTileView(
             }
         },
         update = { playerView ->
-            // slotIndex + channelId keduanya menjadi trigger: update dipanggil
-            // setelah swap maupun ganti channel, sehingga player reference selalu sinkron
-            val exoPlayer = MultiStreamManager.getPlayer(slotIndex)
-            if (playerView.player != exoPlayer) {
-                playerView.player = exoPlayer
+            if (playerView.player !== player) {
+                playerView.player = player
             }
             if (playerView.resizeMode != resizeMode) {
                 playerView.resizeMode = resizeMode

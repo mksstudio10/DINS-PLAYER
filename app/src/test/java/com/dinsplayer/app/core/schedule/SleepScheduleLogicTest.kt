@@ -140,4 +140,17 @@ class SleepScheduleLogicTest {
         assertEquals("05:00", formatRemainingMillis(5 * 60_000L))
         assertEquals("1:05:30", formatRemainingMillis((3600 + 5 * 60 + 30) * 1000L))
     }
+
+    @Test
+    fun dailyScheduleAcrossDstSpringForwardPreservesWallTimeNextDay() {
+        val ny = ZoneId.of("America/New_York")
+        // 2026-03-08 02:00 jumps to 03:00 EDT; a 02:30 daily schedule adjusts to 03:30 on gap day,
+        // and once passed must schedule 02:30 the following day rather than shifting permanently to 03:30.
+        val springDayAfterGap = ZonedDateTime.of(2026, 3, 8, 4, 0, 0, 0, ny)
+        val config = PowerScheduleConfig(enabled = true, mode = ScheduleMode.DAILY, hour = 2, minute = 30)
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 9, 2, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            computeNextTriggerMillis(config, springDayAfterGap),
+        )
+    }
 }
