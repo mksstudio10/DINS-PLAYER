@@ -86,9 +86,6 @@ import android.app.PictureInPictureParams
 import android.os.Build
 import android.util.Rational
 
-import androidx.mediarouter.app.MediaRouteButton
-import com.google.android.gms.cast.framework.CastButtonFactory
-
 @Composable
 fun PlayerScreen(
     title: String = "",
@@ -1725,23 +1722,6 @@ fun PlayerScreen(
                                 modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
                             ) {
                                 Icon(Icons.Filled.Settings, "Setelan", tint = Color.White, modifier = Modifier.size(iconSize))
-                            }
-                            val castAvailable = remember(context) {
-                                runCatching {
-                                    com.google.android.gms.cast.framework.CastContext.getSharedInstance(context)
-                                    true
-                                }.getOrDefault(false)
-                            }
-                            if (castAvailable) {
-                                Spacer(Modifier.width(14.dp))
-                                AndroidView(
-                                    factory = { ctx ->
-                                        MediaRouteButton(ctx).apply {
-                                            runCatching { CastButtonFactory.setUpMediaRouteButton(ctx, this) }
-                                        }
-                                    },
-                                    modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                                )
                             }
                             Spacer(Modifier.width(14.dp))
                             IconButton(

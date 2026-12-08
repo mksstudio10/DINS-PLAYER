@@ -95,6 +95,10 @@ import com.dinsplayer.app.features.mobile.localizedLabel
 import com.dinsplayer.app.ui.theme.*
 import kotlinx.coroutines.launch
 
+// Hosted static Privacy Policy URL
+private const val PRIVACY_POLICY_URL = "https://terms-and-conditions.mkspro.my.id/"
+private const val COMMUNITY_TELEGRAM_URL = "https://t.me/+77Gg3y8Ex_FhZTFh"
+
 @Composable
 fun SetelanScreen(
     firstFocusRequester: FocusRequester? = null
@@ -167,6 +171,8 @@ fun SetelanScreen(
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showEpgDialog by remember { mutableStateOf(false) }
     var showTosDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showCommunityDialog by remember { mutableStateOf(false) }
     var showCustomThemeDialog by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
     var showScheduleDialog by remember { mutableStateOf(false) }
@@ -550,6 +556,34 @@ fun SetelanScreen(
                     modifier = Modifier.padding(start = 68.dp, end = 16.dp)
                 )
 
+                SettingClickableRow(
+                    icon = Icons.Filled.Shield,
+                    title = S.privacyTitle,
+                    subtitle = S.privacySub,
+                    trailingText = S.open,
+                    onClick = { showPrivacyDialog = true }
+                )
+
+                HorizontalDivider(
+                    color = DividerColor,
+                    thickness = 0.8.dp,
+                    modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+                )
+
+                SettingClickableRow(
+                    icon = Icons.Filled.Forum,
+                    title = S.communityTitle,
+                    subtitle = S.communitySub,
+                    trailingText = S.open,
+                    onClick = { showCommunityDialog = true }
+                )
+
+                HorizontalDivider(
+                    color = DividerColor,
+                    thickness = 0.8.dp,
+                    modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+                )
+
                 // Inline Disclaimer Card
                 Row(
                     modifier = Modifier
@@ -620,6 +654,18 @@ fun SetelanScreen(
     if (showTosDialog) {
         TermsOfServiceDialog(
             onDismiss = { showTosDialog = false }
+        )
+    }
+
+    if (showPrivacyDialog) {
+        PrivacyPolicyDialog(
+            onDismiss = { showPrivacyDialog = false }
+        )
+    }
+
+    if (showCommunityDialog) {
+        CommunitySupportDialog(
+            onDismiss = { showCommunityDialog = false }
         )
     }
 
@@ -1738,23 +1784,30 @@ private fun TermsOfServiceDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.75f)),
+                .background(Color.Black.copy(alpha = 0.75f))
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             contentAlignment = Alignment.Center
         ) {
+            val isWide = maxWidth >= 560.dp
+            val maxCardHeight = (maxHeight - 8.dp).coerceAtLeast(240.dp)
             Card(
                 modifier = Modifier
-                    .widthIn(max = 560.dp)
-                    .fillMaxWidth(0.92f)
-                    .padding(16.dp),
+                    .widthIn(max = if (isWide) 600.dp else 460.dp)
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = maxCardHeight)
+                    .pointerInput(Unit) { detectTapGestures { /* consume */ } },
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = BgElevated),
                 border = androidx.compose.foundation.BorderStroke(1.dp, DividerColor)
             ) {
                 Column(
-                    modifier = Modifier.padding(22.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 18.dp)
                 ) {
                     // Header
                     Row(
@@ -1763,7 +1816,7 @@ private fun TermsOfServiceDialog(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(38.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(AccentBlue.copy(alpha = 0.15f))
                                 .border(1.dp, AccentBlue.copy(alpha = 0.3f), RoundedCornerShape(10.dp)),
@@ -1773,11 +1826,11 @@ private fun TermsOfServiceDialog(
                                 imageVector = Icons.Filled.Policy,
                                 contentDescription = null,
                                 tint = AccentBlue,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
 
-                        Spacer(Modifier.width(14.dp))
+                        Spacer(Modifier.width(12.dp))
 
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -1798,53 +1851,547 @@ private fun TermsOfServiceDialog(
                         }
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
 
                     HorizontalDivider(color = DividerColor, thickness = 0.8.dp)
 
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
 
                     // Scrollable Terms Content
+                    val isIndonesian = AppLocaleState.currentLanguage == AppLanguage.INDONESIAN
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 280.dp)
+                            .weight(1f, fill = false)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        TosSection(
-                            title = "1. Pemutar Media Mandiri (Media Player Tool)",
-                            content = "DINS Player adalah aplikasi pemutar media murni. Aplikasi ini TIDAK menyediakan, mengunggah, menjual, atau menyertakan media, video, saluran siaran, atau playlist IPTV bawaan apa pun."
-                        )
-
-                        TosSection(
-                            title = "2. Sumber dan Tanggung Jawab Konten Pengguna",
-                            content = "Seluruh konten yang diputar berasal dari input mandiri pengguna (berkas lokal, URL M3U, atau akun Xtream). Pengguna bertanggung jawab penuh atas keabsahan dan hak cipta materi yang dimuat ke dalam aplikasi."
-                        )
-
-                        TosSection(
-                            title = "3. Ketiadaan Afiliasi Pihak Ketiga",
-                            content = "DINS Player tidak berafiliasi dengan penyedia konten, operator TV, atau layanan pihak ketiga mana pun. Kami tidak bertanggung jawab atas ketersediaan, kualitas, atau isi streaming yang disediakan oleh pihak luar."
-                        )
-
-                        TosSection(
-                            title = "4. Kepatuhan Hak Cipta & DMCA",
-                            content = "Aplikasi ini sepenuhnya menghormati hak kekayaan intelektual dan tidak mendukung atau memfasilitasi penayangan konten yang dilindungi hak cipta tanpa izin sah dari pemilik hak cipta."
-                        )
+                        if (isIndonesian) {
+                            TosSection(
+                                title = "1. Pemutar Media Mandiri (Media Player Tool)",
+                                content = "DINS Player adalah aplikasi pemutar media murni. Aplikasi ini TIDAK menyediakan, mengunggah, menjual, atau menyertakan media, video, saluran siaran, atau playlist IPTV bawaan apa pun."
+                            )
+                            TosSection(
+                                title = "2. Sumber dan Tanggung Jawab Konten Pengguna",
+                                content = "Seluruh konten yang diputar berasal dari input mandiri pengguna (berkas lokal, URL M3U, atau akun Xtream). Pengguna bertanggung jawab penuh atas keabsahan dan hak cipta materi yang dimuat ke dalam aplikasi."
+                            )
+                            TosSection(
+                                title = "3. Ketiadaan Afiliasi Pihak Ketiga",
+                                content = "DINS Player tidak berafiliasi dengan penyedia konten, operator TV, atau layanan pihak ketiga mana pun. Kami tidak bertanggung jawab atas ketersediaan, kualitas, atau isi streaming yang disediakan oleh pihak luar."
+                            )
+                            TosSection(
+                                title = "4. Kepatuhan Hak Cipta & DMCA",
+                                content = "Aplikasi ini sepenuhnya menghormati hak kekayaan intelektual dan tidak mendukung atau memfasilitasi penayangan konten yang dilindungi hak cipta tanpa izin sah dari pemilik hak cipta."
+                            )
+                        } else {
+                            TosSection(
+                                title = "1. Standalone Media Player Tool",
+                                content = "DINS Player is strictly a media player utility. The app DOES NOT provide, upload, sell, or include any built-in media, videos, TV channels, or IPTV playlists."
+                            )
+                            TosSection(
+                                title = "2. User-Provided Sources & Responsibility",
+                                content = "All played content originates solely from user input (local device files, M3U URLs, or Xtream accounts). Users are solely responsible for the legality and copyright permissions of the media they load."
+                            )
+                            TosSection(
+                                title = "3. No Third-Party Affiliation",
+                                content = "DINS Player has no affiliation with any content providers, TV operators, or third-party services, and assumes no responsibility for external stream availability, quality, or content."
+                            )
+                            TosSection(
+                                title = "4. Copyright & DMCA Compliance",
+                                content = "This application respects intellectual property rights and does not endorse or facilitate unauthorized streaming of copyrighted material."
+                            )
+                        }
                     }
 
-                    Spacer(Modifier.height(20.dp))
+                    Spacer(Modifier.height(14.dp))
 
                     Button(
                         onClick = onDismiss,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(44.dp)
                             .focusRequester(closeFocusRequester)
                             .tvFocusRing(RoundedCornerShape(10.dp)),
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
                     ) {
-                        Text(S.tosAcceptClose, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        Text(S.tosAcceptClose, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrivacyPolicyDialog(
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val closeFocusRequester = remember { FocusRequester() }
+    val isIndonesian = AppLocaleState.currentLanguage == AppLanguage.INDONESIAN
+
+    LaunchedEffect(Unit) {
+        for (delayMs in listOf(50L, 150L, 300L)) {
+            kotlinx.coroutines.delay(delayMs)
+            try {
+                closeFocusRequester.requestFocus()
+                break
+            } catch (_: Exception) {}
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.75f))
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val isWide = maxWidth >= 560.dp
+            val maxCardHeight = (maxHeight - 8.dp).coerceAtLeast(240.dp)
+            Card(
+                modifier = Modifier
+                    .widthIn(max = if (isWide) 600.dp else 460.dp)
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = maxCardHeight)
+                    .pointerInput(Unit) { detectTapGestures { /* consume */ } },
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = BgElevated),
+                border = androidx.compose.foundation.BorderStroke(1.dp, DividerColor)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 18.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AccentBlue.copy(alpha = 0.15f))
+                                .border(1.dp, AccentBlue.copy(alpha = 0.3f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        Spacer(Modifier.width(12.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = S.privacyTitle,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                            )
+                            Text(
+                                text = S.privacyDialogSub,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = DividerColor, thickness = 0.8.dp)
+                    Spacer(Modifier.height(12.dp))
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (isIndonesian) {
+                            TosSection(
+                                title = "1. Tanpa Pengumpulan Data & Pelacakan",
+                                content = "DINS Player tidak mengumpulkan data pribadi, tidak memiliki akun pengguna, bebas iklan, dan tidak menggunakan SDK analitik atau pelacakan pihak ketiga."
+                            )
+                            TosSection(
+                                title = "2. Penyimpanan Lokal di Perangkat",
+                                content = "Playlist, kredensial Xtream, riwayat, EPG, dan setelan hanya disimpan di perangkat Anda. Database playlist dikecualikan dari cadangan cloud Android."
+                            )
+                            TosSection(
+                                title = "3. Izin Perangkat",
+                                content = "Akses jaringan dipakai untuk memutar stream Anda; akses video lokal hanya dipakai di tab Lokal; notifikasi & jadwal hanya aktif jika Anda menyalakan Sleep Timer atau Jadwal Nyala/Mati."
+                            )
+                            TosSection(
+                                title = "4. Koneksi Langsung ke Server Pilihan Anda",
+                                content = "Pemutar terhubung langsung ke URL stream atau EPG yang Anda muat, sedangkan server impor web hanya aktif sementara di jaringan Wi-Fi/LAN lokal Anda."
+                            )
+                        } else {
+                            TosSection(
+                                title = "1. Zero Data Collection & Tracking",
+                                content = "DINS Player does not collect personal data, does not require accounts, contains no ads, and integrates no third-party analytics or tracking SDKs."
+                            )
+                            TosSection(
+                                title = "2. Local-Only Device Storage",
+                                content = "Playlists, Xtream credentials, history, EPG links, and settings stay strictly on your device. The playlist database is excluded from Android cloud backup."
+                            )
+                            TosSection(
+                                title = "3. App Permissions",
+                                content = "Network access plays user-provided streams; local video storage access is used only in the Local tab; notifications and schedules run only if enabled."
+                            )
+                            TosSection(
+                                title = "4. Direct Connections to Your Sources",
+                                content = "Streams and EPG links connect directly to servers you configure, while the optional web import server runs strictly inside your local Wi-Fi/LAN."
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (PRIVACY_POLICY_URL.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(PRIVACY_POLICY_URL))
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .tvFocusRing(RoundedCornerShape(10.dp)),
+                                shape = RoundedCornerShape(10.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, AccentBlue.copy(alpha = 0.65f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                            ) {
+                                Text(
+                                    text = S.privacyOpenWeb,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .focusRequester(closeFocusRequester)
+                                .tvFocusRing(RoundedCornerShape(10.dp)),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = S.tosAcceptClose,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommunitySupportDialog(
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val closeFocusRequester = remember { FocusRequester() }
+    val isIndonesian = AppLocaleState.currentLanguage == AppLanguage.INDONESIAN
+
+    LaunchedEffect(Unit) {
+        for (delayMs in listOf(50L, 150L, 300L)) {
+            kotlinx.coroutines.delay(delayMs)
+            try {
+                closeFocusRequester.requestFocus()
+                break
+            } catch (_: Exception) {}
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.75f))
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val isWide = maxWidth >= 560.dp
+            val maxCardHeight = (maxHeight - 8.dp).coerceAtLeast(240.dp)
+            val qrSize = if (maxHeight < 420.dp) 124.dp else 152.dp
+            val rulesTitle = if (isIndonesian) "Tujuan Grup & Aturan Komunitas" else "Group Purpose & Guidelines"
+            val rulesContent = if (isIndonesian) {
+                "Grup ini khusus untuk tanya jawab penggunaan aplikasi, diskusi fitur, dan laporan bug DINS Player. Dilarang membagikan playlist IPTV, tautan siaran berhak cipta, atau promosi jual-beli layanan streaming."
+            } else {
+                "This group is dedicated solely to technical support, feature discussions, and bug reports for DINS Player. Sharing IPTV playlists, copyrighted stream links, or promoting paid streaming services is strictly prohibited."
+            }
+
+            Card(
+                modifier = Modifier
+                    .widthIn(max = if (isWide) 680.dp else 460.dp)
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = maxCardHeight)
+                    .pointerInput(Unit) { detectTapGestures { /* consume */ } },
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = BgElevated),
+                border = androidx.compose.foundation.BorderStroke(1.dp, DividerColor)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 18.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AccentBlue.copy(alpha = 0.15f))
+                                .border(1.dp, AccentBlue.copy(alpha = 0.3f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Forum,
+                                contentDescription = null,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        Spacer(Modifier.width(12.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = S.communityTitle,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                            )
+                            Text(
+                                text = S.communityDialogSub,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = DividerColor, thickness = 0.8.dp)
+                    Spacer(Modifier.height(14.dp))
+
+                    if (isWide) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(qrSize)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White)
+                                    .padding(8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                com.dinsplayer.app.features.playlist.QrCodeCanvas(
+                                    content = COMMUNITY_TELEGRAM_URL,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = S.communityQrHint,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = TextSecondary,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp
+                                    )
+                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(AccentBlue.copy(alpha = 0.08f))
+                                        .border(1.dp, AccentBlue.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = COMMUNITY_TELEGRAM_URL,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 12.sp
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                TosSection(title = rulesTitle, content = rulesContent)
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(qrSize)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White)
+                                    .padding(8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                com.dinsplayer.app.features.playlist.QrCodeCanvas(
+                                    content = COMMUNITY_TELEGRAM_URL,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
+                            Text(
+                                text = S.communityQrHint,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                ),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(AccentBlue.copy(alpha = 0.08f))
+                                    .border(1.dp, AccentBlue.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = COMMUNITY_TELEGRAM_URL,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.sp
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            TosSection(title = rulesTitle, content = rulesContent)
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, android.net.Uri.parse(COMMUNITY_TELEGRAM_URL))
+                                    )
+                                }.onFailure {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        S.communityNoBrowserToast,
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .tvFocusRing(RoundedCornerShape(10.dp)),
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, AccentBlue.copy(alpha = 0.65f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = S.communityOpenTelegram,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Button(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .focusRequester(closeFocusRequester)
+                                .tvFocusRing(RoundedCornerShape(10.dp)),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = S.close,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

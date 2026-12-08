@@ -188,13 +188,8 @@ object EpgManager {
             .readTimeout(12, TimeUnit.SECONDS)
     ).build()
 
-    // Default EPGs provided by the user
-    val defaultUrls = listOf(
-        "https://raw.githubusercontent.com/AqFad2811/epg/refs/heads/main/indonesia.xml",
-        "https://raw.githubusercontent.com/apistech/project/refs/heads/main/epgs/guide.xml",
-        "https://www.open-epg.com/files/indonesia1.xml",
-        "https://bit.ly/AstroEpg"
-    )
+    // Default EPGs remain empty until the user adds XMLTV sources or loads a playlist with url-tvg
+    val defaultUrls: List<String> = emptyList()
 
     private fun setUrlStatus(url: String, status: EpgUrlStatus) {
         _urlStatuses.update { current -> current + (url to status) }

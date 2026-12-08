@@ -422,12 +422,6 @@ internal fun PowerScheduleDialog(
     val exactAlarmMissing = remember(activeTab, draftOn.enabled, draftOff.enabled, permissionTick) {
         (draftOn.enabled || draftOff.enabled) && !SleepScheduleManager.canScheduleExactAlarms(context)
     }
-    val overlayMissing = remember(activeTab, draftOn.enabled, permissionTick) {
-        activeTab == ScheduleType.POWER_ON &&
-            draftOn.enabled &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            !SleepScheduleManager.canDrawOverlays(context)
-    }
 
     val nextPreviewMillis = remember(currentDraft) {
         computeNextTriggerMillis(currentDraft, ZonedDateTime.now())
@@ -804,24 +798,6 @@ internal fun PowerScheduleDialog(
                                     )
                                 }.onFailure {
                                     Toast.makeText(context, strings.scheduleExactAlarmHint, Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                        )
-                    }
-
-                    if (overlayMissing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        PermissionHintCard(
-                            message = strings.scheduleOverlayHint,
-                            actionLabel = strings.scheduleOverlayAction,
-                            onAction = {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-                                            data = Uri.parse("package:${context.packageName}")
-                                        }
-                                    )
-                                }.onFailure {
-                                    Toast.makeText(context, strings.scheduleOverlayHint, Toast.LENGTH_SHORT).show()
                                 }
                             },
                         )

@@ -16,16 +16,10 @@
     <!-- Keep screen on during playback -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Foreground service for media playback -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-
     <!-- Sleep timer & on/off schedules -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- TV features (optional, gracefully degraded on mobile) -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -44,12 +38,7 @@
         android:theme="@style/Theme.DINSPLAYER"
         android:hardwareAccelerated="true"
         android:usesCleartextTraffic="true"
-        android:requestLegacyExternalStorage="true"
         tools:targetApi="31">
-
-        <meta-data
-            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
-            android:value="com.dinsplayer.app.core.cast.CastOptionsProvider" />
 
         <activity
             android:name=".MainActivity"
@@ -132,16 +121,6 @@
             android:hardwareAccelerated="true"
             android:theme="@style/Theme.DINSPLAYER"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
-
-        <!-- Player Service for background playback -->
-        <service
-            android:name=".core.player.PlayerService"
-            android:foregroundServiceType="mediaPlayback"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="androidx.media3.session.MediaSessionService" />
-            </intent-filter>
-        </service>
 
         <receiver
             android:name=".core.schedule.SleepScheduleReceiver"

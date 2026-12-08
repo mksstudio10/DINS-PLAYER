@@ -118,7 +118,6 @@ class PlayerActivity : AppCompatActivity() {
     override fun onStop() {
         if (!isFinishing &&
             !isChangingConfigurations &&
-            !com.dinsplayer.app.core.player.PlayerService.isRunning &&
             Media3Manager.state.value == PlayerState.Playing
         ) {
             pausedByStop = true
@@ -134,7 +133,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         activeInstances = (activeInstances - 1).coerceAtLeast(0)
-        if (isFinishing && activeInstances == 0 && !com.dinsplayer.app.core.player.PlayerService.isRunning) {
+        if (isFinishing && activeInstances == 0) {
             Media3Manager.stop()
         }
         super.onDestroy()

@@ -208,7 +208,7 @@ object StreamPlaybackFactory {
 
     /**
      * Resolve `api.php?action=direct` (302 Location atau JSON tanpa menghabiskan token),
-     * lalu bangun MediaSource lengkap dengan interceptor header, auto-inject Vidio/Akamai,
+     * lalu bangun MediaSource lengkap dengan interceptor header,
      * sniffing manifest tanpa ekstensi, LiveIptvDataSource, dan DRM.
      */
     fun resolveAndBuildMediaSource(
@@ -253,12 +253,6 @@ object StreamPlaybackFactory {
                 } else {
                     put(cleanKey, cleanVal)
                 }
-            }
-            val lowerUrl = resolvedUrl.lowercase()
-            if (lowerUrl.contains("vidio") || lowerUrl.contains("akamaized.net")) {
-                if (!keys.any { it.equals("Referer", ignoreCase = true) }) put("Referer", "https://m.vidio.com/")
-                if (!keys.any { it.equals("Origin", ignoreCase = true) }) put("Origin", "https://m.vidio.com")
-                if (get("User-Agent").isNullOrBlank()) put("User-Agent", defaultAndroidUa)
             }
         }
 

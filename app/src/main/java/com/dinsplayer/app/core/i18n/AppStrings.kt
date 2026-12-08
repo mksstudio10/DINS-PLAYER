@@ -303,6 +303,20 @@ data class AppStrings(
     val sleepSchedule: SleepScheduleStrings,
 
     val languageNames: Map<AppLanguage, String>,
+
+    // Privacy policy (default English fallback for non-EN/ID locales)
+    val privacyTitle: String = "Privacy Policy",
+    val privacySub: String = "Local-first storage & zero tracking",
+    val privacyDialogSub: String = "How DINS Player handles your data",
+    val privacyOpenWeb: String = "Open Web Version",
+
+    // Community support group (default English fallback for non-EN/ID locales)
+    val communityTitle: String = "Community & Support",
+    val communitySub: String = "Q&A, app usage help & bug reports (Telegram)",
+    val communityDialogSub: String = "Official Telegram support group",
+    val communityQrHint: String = "Scan this QR code from your phone (recommended on TV) or tap Open Telegram below.",
+    val communityOpenTelegram: String = "Open Telegram",
+    val communityNoBrowserToast: String = "Scan the QR code or open the link from your phone",
 )
 
 data class SleepScheduleStrings(

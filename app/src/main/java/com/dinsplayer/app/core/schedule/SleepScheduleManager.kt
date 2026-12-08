@@ -12,7 +12,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -23,7 +22,6 @@ import com.dinsplayer.app.R
 import com.dinsplayer.app.core.i18n.S
 import com.dinsplayer.app.core.player.Media3Manager
 import com.dinsplayer.app.core.player.MultiStreamManager
-import com.dinsplayer.app.core.player.PlayerService
 import com.dinsplayer.app.data.KEY_SCHEDULE_OFF_RAW
 import com.dinsplayer.app.data.KEY_SCHEDULE_ON_RAW
 import com.dinsplayer.app.data.KEY_SLEEP_END_EPOCH_MS
@@ -84,11 +82,6 @@ internal object SleepScheduleManager {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
         return am.canScheduleExactAlarms()
-    }
-
-    fun canDrawOverlays(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
-        return Settings.canDrawOverlays(context)
     }
 
     suspend fun startSleepTimer(context: Context, durationMinutes: Int): Long = scheduleMutex.withLock {
@@ -228,7 +221,6 @@ internal object SleepScheduleManager {
         withContext(Dispatchers.Main.immediate) {
             runCatching { Media3Manager.stop() }
             runCatching { MultiStreamManager.releaseAll() }
-            runCatching { appCtx.stopService(Intent(appCtx, PlayerService::class.java)) }
 
             val snapshot = synchronized(activityRefs) {
                 activityRefs.mapNotNull { it.get() }
@@ -296,11 +288,6 @@ internal object SleepScheduleManager {
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val allowFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                nm?.canUseFullScreenIntent() == true
-            } else {
-                true
-            }
             val builder = NotificationCompat.Builder(context, NOTIF_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_dins_logo)
                 .setContentTitle(S.sleepSchedule.scheduleOnNotifTitle)
@@ -309,9 +296,6 @@ internal object SleepScheduleManager {
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)
                 .setContentIntent(contentPending)
-            if (allowFullScreen) {
-                builder.setFullScreenIntent(contentPending, true)
-            }
             NotificationManagerCompat.from(context).notify(NOTIF_ID_SCHEDULE_ON, builder.build())
         }.onFailure {
             Log.w(TAG, "Failed to post power-on notification: ${it.message}")

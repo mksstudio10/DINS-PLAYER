@@ -14,7 +14,7 @@ import androidx.media3.extractor.mp4.PsshAtomUtil
 /**
  * ClearKey DASH fix.
  *
- * Transvision/cubmu manifests declare `<ContentProtection>` only under the Widevine scheme
+ * Some DASH manifests declare `<ContentProtection>` only under the Widevine scheme
  * (`urn:uuid:edef8ba9-...`) and carry no `pssh` element; the actual KID lives solely in the init
  * segment `tenc` box (16 zero bytes). The DASH parser therefore builds [DrmInitData] containing a
  * single Widevine [DrmInitData.SchemeData] with `data == null`.

@@ -509,7 +509,7 @@ object Media3Manager {
             val ctx = appContext ?: return@post
             if (player == null) return@post
             if (activeBufferPreset == com.dinsplayer.app.data.PlayerSettings.bufferPreset) return@post
-            if (_state.value != PlayerState.Idle || PlayerService.isRunning) return@post
+            if (_state.value != PlayerState.Idle) return@post
             release()
             init(ctx)
         }

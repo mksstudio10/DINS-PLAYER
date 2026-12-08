@@ -84,7 +84,6 @@ class MainActivity : AppCompatActivity() {
         if (
             isFinishing &&
             activeInstances == 0 &&
-            !com.dinsplayer.app.core.player.PlayerService.isRunning &&
             !com.dinsplayer.app.features.player.PlayerActivity.hasActiveInstance()
         ) {
             Media3Manager.release()

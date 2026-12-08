@@ -8,11 +8,6 @@
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
 
-# Cast: the SDK instantiates the options provider by the class name written in the manifest
-# <meta-data>, which R8 does not see as a reference.
--keep class com.dinsplayer.app.core.cast.CastOptionsProvider { *; }
--keep class * implements com.google.android.gms.cast.framework.OptionsProvider { *; }
-
 # NextLib FFmpeg audio extension: the native library looks these classes up over JNI.
 -keep class io.github.anilbeesetti.nextlib.** { *; }
 -dontwarn io.github.anilbeesetti.nextlib.**
