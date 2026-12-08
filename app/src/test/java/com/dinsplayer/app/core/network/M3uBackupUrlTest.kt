@@ -1,5 +1,6 @@
 package com.dinsplayer.app.core.network
 
+import com.dinsplayer.app.core.player.DrmLicenseUtils
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -126,5 +127,31 @@ class M3uBackupUrlTest {
         assertEquals(2, channels.size)
         assertEquals("https://plain1.example.com/live.m3u8", channels[0].url)
         assertEquals("https://plain2.example.com/live.m3u8", channels[1].url)
+    }
+
+    @Test
+    fun parsesWidevineKodipropLicenseKeyWithPipeHeaders() = runBlocking {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="ch-001" group-title="National",Sample TV
+            #KODIPROP:inputstream=inputstream.adaptive
+            #KODIPROP:inputstream.adaptive.manifest_type=mpd
+            #KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
+            #KODIPROP:inputstream.adaptive.license_key=https://lic.example.com/widevine?Authorization=hdr.payload.sig|Content-Type=application/octet-stream&User-Agent=TestPlayer/1.0&Referer=https://example.com/
+            https://cdn.example.com/stream/index.mpd
+        """.trimIndent()
+
+        val channels = M3uParser.parseM3uString(playlistId = 1L, m3u = m3u)
+        assertEquals(1, channels.size)
+        val ch = channels[0]
+        assertEquals("widevine", ch.drmScheme)
+        assertEquals("mpd", ch.manifestType)
+        assertEquals("https://cdn.example.com/stream/index.mpd", ch.url)
+
+        val parsedLicense = DrmLicenseUtils.parseKodiLicenseKey(ch.drmLicenseUri!!)
+        assertEquals("https://lic.example.com/widevine?Authorization=hdr.payload.sig", parsedLicense.uri)
+        assertEquals("application/octet-stream", parsedLicense.headers["Content-Type"])
+        assertEquals("TestPlayer/1.0", parsedLicense.headers["User-Agent"])
+        assertEquals("https://example.com/", parsedLicense.headers["Referer"])
     }
 }

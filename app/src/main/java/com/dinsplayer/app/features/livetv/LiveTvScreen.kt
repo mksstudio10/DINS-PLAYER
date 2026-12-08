@@ -198,6 +198,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
             errorMessage = ""
             loadingMessage = ""
             Media3Manager.setActiveChannels(emptyList())
+            Media3Manager.setActivePlaylist(null)
             Media3Manager.setActivePlaylistProtected(false)
             return@LaunchedEffect
         }
@@ -227,6 +228,7 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
             channelItems = fetchedItems
             // Push channel list to Media3Manager so PlayerScreen can use it for in-player menu
             Media3Manager.setActiveChannels(fetchedItems)
+            Media3Manager.setActivePlaylist(targetPlaylist)
             Media3Manager.setActivePlaylistProtected(
                 com.dinsplayer.app.core.network.PlaylistProtection.isProtected(targetPlaylist)
             )

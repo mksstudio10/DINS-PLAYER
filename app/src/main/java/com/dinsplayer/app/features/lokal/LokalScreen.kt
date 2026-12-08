@@ -820,6 +820,7 @@ private fun playVideo(context: Context, video: VideoFile, folderVideos: List<Vid
             url = vUri.toString()
         )
     }
+    Media3Manager.setActivePlaylist(null)
     Media3Manager.setActiveChannels(playlist, video.id.toString())
     Media3Manager.play(url = videoContentUri(video).toString(), title = video.name)
     Media3Manager.launchPlayer(context)

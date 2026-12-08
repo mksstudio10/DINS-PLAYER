@@ -53,6 +53,13 @@ object Media3Manager {
     private val _isActivePlaylistProtected = MutableStateFlow(false)
     val isActivePlaylistProtected: StateFlow<Boolean> = _isActivePlaylistProtected
 
+    @Volatile
+    private var activePlaylist: com.dinsplayer.app.data.models.Playlist? = null
+
+    fun setActivePlaylist(playlist: com.dinsplayer.app.data.models.Playlist?) {
+        activePlaylist = playlist
+    }
+
     fun setActivePlaylistProtected(protected: Boolean) {
         _isActivePlaylistProtected.value = protected
     }
@@ -114,6 +121,13 @@ object Media3Manager {
     private var bufferingTimeoutRunnable: Runnable? = null
     private var currentBaseHeaders: Map<String, String> = emptyMap()
     private var drmRetryCount: Int = 0
+    @Volatile
+    private var playlistRefreshAttempts: Int = 0
+    @Volatile
+    private var lastPlaylistRefreshElapsedMs: Long = 0L
+
+    private const val MAX_PLAYLIST_REFRESH_ATTEMPTS = 1
+    private const val PLAYLIST_REFRESH_COOLDOWN_MS = 5_000L
 
     private val playExecutor: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newFixedThreadPool(3) { r ->
         Thread(r, "Media3PlayWorker").apply { isDaemon = true }
@@ -177,6 +191,7 @@ object Media3Manager {
                         if (playbackState == Player.STATE_READY) {
                             cancelPendingTimers()
                             drmRetryCount = 0
+                            playlistRefreshAttempts = 0
                             _fallbackStatus.value = ""
                         }
 
@@ -223,7 +238,7 @@ object Media3Manager {
                         val errSeq = attachedPlaySequence
                         if (errSeq != playSequence.get()) return
                         val cause = error.cause?.message ?: ""
-                        val httpEx = error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+                        val httpEx = StreamPlaybackFactory.findNestedHttpException(error)
                         val httpCode = httpEx?.responseCode ?: 0
                         val failedUrl = httpEx?.dataSpec?.uri?.toString() ?: ""
 
@@ -239,7 +254,7 @@ object Media3Manager {
                             }
                             return
                         }
-                        handleSourceFailure(error.errorCode, detail, errSeq)
+                        handleSourceFailure(error.errorCode, httpCode, detail, errSeq)
                     }
                 })
             }
@@ -287,6 +302,7 @@ object Media3Manager {
         _currentTitle.value = title
         currentBaseHeaders = extraHeaders
         drmRetryCount = 0
+        playlistRefreshAttempts = 0
         _fallbackStatus.value = ""
         startSource(startIndex.coerceIn(0, sources.lastIndex))
     }
@@ -296,6 +312,7 @@ object Media3Manager {
         if (player == null || index !in sources.indices) return
         cancelPendingTimers()
         drmRetryCount = 0
+        playlistRefreshAttempts = 0
         _fallbackStatus.value = ""
         startSource(index)
     }
@@ -318,6 +335,94 @@ object Media3Manager {
         }
     }
 
+    private fun buildMergedHeaders(source: StreamSource): Map<String, String> =
+        buildMap {
+            putAll(currentBaseHeaders)
+            if (source.referer.isNotBlank() && keys.none { it.equals("Referer", ignoreCase = true) }) {
+                put("Referer", source.referer)
+            }
+            if (source.origin.isNotBlank() && keys.none { it.equals("Origin", ignoreCase = true) }) {
+                put("Origin", source.origin)
+            }
+        }
+
+    private fun refreshActiveChannelFromPlaylist(context: Context): List<StreamSource>? {
+        val playlist = activePlaylist ?: return null
+        if (playlist.type != com.dinsplayer.app.data.models.PlaylistType.M3U_URL) return null
+
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        if (nowElapsed - lastPlaylistRefreshElapsedMs < PLAYLIST_REFRESH_COOLDOWN_MS) {
+            return null
+        }
+        lastPlaylistRefreshElapsedMs = nowElapsed
+
+        val refreshedChannels = runCatching {
+            kotlinx.coroutines.runBlocking {
+                com.dinsplayer.app.core.network.M3uParser.parsePlaylist(playlist, context)
+            }
+        }.getOrElse { e ->
+            android.util.Log.w("Media3Manager", "Playlist refresh failed: ${e.message}")
+            return null
+        }
+        if (refreshedChannels.isEmpty()) return null
+
+        val currentChannelId = _activeChannelId.value
+        val currentTvgId = _activeChannels.value
+            .firstOrNull { it.id == currentChannelId }
+            ?.tvgId
+            .orEmpty()
+        val matched = DrmLicenseUtils.findMatchingChannel(
+            channels = refreshedChannels,
+            currentTitle = _currentTitle.value,
+            currentTvgId = currentTvgId,
+            currentUrl = _currentUrl.value,
+        ) ?: return null
+
+        val refreshedItems = refreshedChannels.map { ch ->
+            ChannelItem(
+                id = ch.id.toString(),
+                name = ch.name,
+                groupTitle = ch.groupTitle,
+                logoUrl = ch.logoUrl,
+                url = ch.url,
+                userAgent = ch.userAgent,
+                referer = ch.referer,
+                origin = ch.origin,
+                drmScheme = ch.drmScheme.takeIf { it.isNotBlank() },
+                drmLicenseUri = ch.drmLicenseUri?.takeIf { it.isNotBlank() },
+                manifestType = ch.manifestType,
+                tvgId = ch.tvgId,
+                streamSources = ch.resolvedSources(),
+            )
+        }
+        mainHandler.post {
+            if (activePlaylist?.id == playlist.id) {
+                _activeChannels.value = refreshedItems
+                _activeChannelId.value = matched.id.toString()
+            }
+        }
+        return matched.resolvedSources().takeIf { it.isNotEmpty() }
+    }
+
+    private fun isTokenOrAuthFailure(errorCode: Int, httpCode: Int): Boolean =
+        httpCode == 401 ||
+            httpCode == 403 ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED
+
+    private fun hasRefreshedStreamData(
+        oldSources: List<StreamSource>,
+        newSources: List<StreamSource>?,
+    ): Boolean {
+        if (newSources.isNullOrEmpty()) return false
+        if (oldSources.size != newSources.size) return true
+        return oldSources.zip(newSources).any { (oldS, newS) ->
+            oldS.url != newS.url ||
+                oldS.drmLicenseUri != newS.drmLicenseUri ||
+                oldS.drmKey != newS.drmKey
+        }
+    }
+
     private fun startSource(index: Int) {
         val p = player ?: return
         val sources = _streamSources.value
@@ -332,15 +437,7 @@ object Media3Manager {
 
         scheduleBufferingTimeout(seq)
 
-        val mergedHeaders = buildMap<String, String> {
-            putAll(currentBaseHeaders)
-            if (source.referer.isNotBlank() && keys.none { it.equals("Referer", ignoreCase = true) }) {
-                put("Referer", source.referer)
-            }
-            if (source.origin.isNotBlank() && keys.none { it.equals("Origin", ignoreCase = true) }) {
-                put("Origin", source.origin)
-            }
-        }
+        val mergedHeaders = buildMergedHeaders(source)
 
         android.util.Log.i(
             "Media3Manager",
@@ -355,17 +452,43 @@ object Media3Manager {
                 val drmProv = baseDrmProvider ?: throw IllegalStateException("baseDrmProvider is null")
                 val retryPol = baseRetryPolicy ?: throw IllegalStateException("baseRetryPolicy is null")
 
+                var activeSource = source
+                var activeHeaders = mergedHeaders
+                if (playlistRefreshAttempts < MAX_PLAYLIST_REFRESH_ATTEMPTS &&
+                    activePlaylist?.type == com.dinsplayer.app.data.models.PlaylistType.M3U_URL &&
+                    (DrmLicenseUtils.isTokenExpired(source.drmLicenseUri) || DrmLicenseUtils.isTokenExpired(source.url))
+                ) {
+                    playlistRefreshAttempts++
+                    android.util.Log.i("Media3Manager", "Detected expired token before play (#$seq), refreshing M3U_URL playlist")
+                    val refreshedSources = refreshActiveChannelFromPlaylist(pContext)
+                    if (seq != playSequence.get()) return@execute
+                    if (!refreshedSources.isNullOrEmpty()) {
+                        activeSource = refreshedSources.getOrNull(index) ?: refreshedSources.first()
+                        activeHeaders = buildMergedHeaders(activeSource)
+                        val updatedIndex = refreshedSources.indexOf(activeSource).coerceAtLeast(0)
+                        mainHandler.post {
+                            if (seq == playSequence.get()) {
+                                _streamSources.value = refreshedSources
+                                _currentSourceIndex.value = updatedIndex
+                                _currentUrl.value = activeSource.url
+                                _currentDrmScheme.value = activeSource.drmScheme.takeIf { it.isNotBlank() }
+                                _currentDrmLicenseUri.value = activeSource.drmLicenseUri
+                            }
+                        }
+                    }
+                }
+
                 val built = StreamPlaybackFactory.resolveAndBuildMediaSource(
                     context = pContext,
                     okClient = okClient,
                     drmProvider = drmProv,
                     retryPolicy = retryPol,
-                    url = source.url,
-                    userAgent = source.userAgent,
-                    headers = mergedHeaders,
-                    drmScheme = source.drmScheme.takeIf { it.isNotBlank() },
-                    drmLicenseUri = source.drmLicenseUri,
-                    manifestType = source.manifestType.takeIf { it.isNotBlank() },
+                    url = activeSource.url,
+                    userAgent = activeSource.userAgent,
+                    headers = activeHeaders,
+                    drmScheme = activeSource.drmScheme.takeIf { it.isNotBlank() },
+                    drmLicenseUri = activeSource.drmLicenseUri,
+                    manifestType = activeSource.manifestType.takeIf { it.isNotBlank() },
                 )
 
                 if (seq != playSequence.get()) return@execute
@@ -383,7 +506,7 @@ object Media3Manager {
                 android.util.Log.e("Media3Manager", "Worker failed during startSource() (#$seq)!", e)
                 mainHandler.post {
                     if (seq != playSequence.get()) return@post
-                    handleSourceFailure(0, "Gagal mempersiapkan channel: ${e.message}", seq)
+                    handleSourceFailure(0, 0, "Gagal mempersiapkan channel: ${e.message}", seq)
                 }
             }
         }
@@ -404,6 +527,7 @@ object Media3Manager {
                 )
                 handleSourceFailure(
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                    0,
                     "Timeout",
                     seq,
                 )
@@ -413,9 +537,42 @@ object Media3Manager {
         mainHandler.postDelayed(runnable, 25_000L)
     }
 
-    private fun handleSourceFailure(errorCode: Int, detail: String, seq: Long) {
+    private fun handleSourceFailure(errorCode: Int, httpCode: Int, detail: String, seq: Long) {
         if (seq != playSequence.get()) return
         cancelPendingTimers()
+
+        val shouldRefreshPlaylist = activePlaylist?.type == com.dinsplayer.app.data.models.PlaylistType.M3U_URL &&
+            playlistRefreshAttempts < MAX_PLAYLIST_REFRESH_ATTEMPTS &&
+            isTokenOrAuthFailure(errorCode, httpCode)
+        val pContext = appContext
+        if (shouldRefreshPlaylist && pContext != null) {
+            playlistRefreshAttempts++
+            val currentSources = _streamSources.value
+            _state.value = PlayerState.Loading
+            _fallbackStatus.value = com.dinsplayer.app.core.i18n.S.fmtRetryingStream(1, 1)
+            playExecutor.execute {
+                val refreshedSources = refreshActiveChannelFromPlaylist(pContext)
+                if (seq != playSequence.get()) return@execute
+                val changed = hasRefreshedStreamData(currentSources, refreshedSources)
+                mainHandler.post {
+                    if (seq != playSequence.get()) return@post
+                    if (changed && !refreshedSources.isNullOrEmpty()) {
+                        _streamSources.value = refreshedSources
+                        drmRetryCount = 0
+                        startSource(0)
+                    } else {
+                        applyFallbackPolicyDecision(errorCode, detail, seq)
+                    }
+                }
+            }
+            return
+        }
+
+        applyFallbackPolicyDecision(errorCode, detail, seq)
+    }
+
+    private fun applyFallbackPolicyDecision(errorCode: Int, detail: String, seq: Long) {
+        if (seq != playSequence.get()) return
         val p = player ?: return
         val sources = _streamSources.value
         val curIdx = _currentSourceIndex.value
@@ -471,6 +628,7 @@ object Media3Manager {
 
     fun stop() {
         playSequence.incrementAndGet()
+        playlistRefreshAttempts = 0
         cancelPendingTimers()
         player?.let {
             it.stop()
@@ -518,6 +676,8 @@ object Media3Manager {
     fun release() {
         playSequence.incrementAndGet()
         attachedPlaySequence = 0L
+        playlistRefreshAttempts = 0
+        activePlaylist = null
         cancelPendingTimers()
         player?.release()
         player = null

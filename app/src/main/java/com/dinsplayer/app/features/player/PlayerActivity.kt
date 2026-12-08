@@ -79,6 +79,7 @@ class PlayerActivity : AppCompatActivity() {
         val urlStr = uri.toString()
         if (urlStr.isNotBlank()) {
             val title = uri.lastPathSegment?.substringAfterLast("/") ?: "Video"
+            Media3Manager.setActivePlaylist(null)
             Media3Manager.setActiveChannelId("")
             Media3Manager.play(url = urlStr, title = title)
         }

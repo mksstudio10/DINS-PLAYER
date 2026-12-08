@@ -158,6 +158,7 @@ fun BerandaScreen(
 
         val autoManifestType = if (targetForm.url.lowercase().contains(".mpd")) "mpd" else if (targetForm.url.lowercase().contains(".m3u8")) "hls" else null
 
+        Media3Manager.setActivePlaylist(null)
         Media3Manager.play(
             url = targetForm.url.trim(),
             userAgent = ua,

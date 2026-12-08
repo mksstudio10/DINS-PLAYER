@@ -226,9 +226,11 @@ object StreamPlaybackFactory {
         val (resolvedUrl, resolvedScheme, resolvedLicense) = resolveApiDirectUrl(url, userAgent, headers)
         val rawScheme = (resolvedScheme ?: drmScheme)?.takeIf { it.isNotBlank() }
         val finalDrmLicense = (resolvedLicense ?: drmLicenseUri)?.takeIf { it.isNotBlank() }
+        val parsedLicense = finalDrmLicense?.let { DrmLicenseUtils.parseKodiLicenseKey(it) }
+        val cleanLicenseUri = parsedLicense?.uri?.takeIf { it.isNotBlank() }
         val finalDrmScheme = when {
             rawScheme != null -> rawScheme
-            finalDrmLicense != null -> "clearkey"
+            cleanLicenseUri != null -> "clearkey"
             else -> null
         }
 
@@ -266,7 +268,7 @@ object StreamPlaybackFactory {
             }
         } catch (_: Exception) {}
 
-        val hasDrm = finalDrmScheme != null && finalDrmLicense != null
+        val hasDrm = finalDrmScheme != null && cleanLicenseUri != null
         val explicitHls = manifestType?.equals("hls", ignoreCase = true) == true ||
             manifestType?.contains("m3u", ignoreCase = true) == true ||
             sniffUrl.contains(".m3u8", ignoreCase = true) ||
@@ -353,13 +355,19 @@ object StreamPlaybackFactory {
                 androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             )
 
-        val isClearKey = finalDrmLicense != null && (finalDrmScheme == null || finalDrmScheme.equals("clearkey", ignoreCase = true))
-        val isHttpClearKey = finalDrmLicense?.let {
+        val licenseHeaders = if (parsedLicense != null && parsedLicense.headers.isNotEmpty()) {
+            DrmLicenseUtils.mergeHeadersCaseInsensitive(requestHeaders, parsedLicense.headers)
+        } else {
+            requestHeaders
+        }
+
+        val isClearKey = cleanLicenseUri != null && (finalDrmScheme == null || finalDrmScheme.equals("clearkey", ignoreCase = true))
+        val isHttpClearKey = cleanLicenseUri?.let {
             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
         } == true
         // HTTP ClearKey URIs are handled (and cached) by drmProvider; only inline ClearKey bypasses it.
         val activeDrmManager = if (isClearKey && !isHttpClearKey) {
-            buildClearKeyDrmSessionManager(finalDrmLicense!!)
+            buildClearKeyDrmSessionManager(cleanLicenseUri!!)
         } else {
             null
         }
@@ -373,21 +381,35 @@ object StreamPlaybackFactory {
             .setLoadErrorHandlingPolicy(retryPolicy)
 
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(resolvedUrl))
-        if (isDash) mediaItemBuilder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD)
-        else if (isHls) mediaItemBuilder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
+        if (isDash) {
+            mediaItemBuilder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD)
+            if (!resolvedUrl.startsWith("file://", ignoreCase = true) &&
+                !resolvedUrl.startsWith("content://", ignoreCase = true)
+            ) {
+                mediaItemBuilder.setLiveConfiguration(
+                    MediaItem.LiveConfiguration.Builder()
+                        .setTargetOffsetMs(20_000L)
+                        .setMinPlaybackSpeed(0.97f)
+                        .setMaxPlaybackSpeed(1.03f)
+                        .build()
+                )
+            }
+        } else if (isHls) {
+            mediaItemBuilder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
+        }
 
-        if (finalDrmLicense != null && finalDrmScheme != null) {
+        if (cleanLicenseUri != null && finalDrmScheme != null) {
             val uuid = when (finalDrmScheme.lowercase()) {
                 "widevine" -> androidx.media3.common.C.WIDEVINE_UUID
                 "playready" -> androidx.media3.common.C.PLAYREADY_UUID
                 else -> androidx.media3.common.C.CLEARKEY_UUID
             }
             val drmBuilder = MediaItem.DrmConfiguration.Builder(uuid)
-                .setLicenseUri(finalDrmLicense)
-                .setMultiSession(false)
+                .setLicenseUri(cleanLicenseUri)
+                .setMultiSession(uuid == androidx.media3.common.C.WIDEVINE_UUID)
                 .setForceDefaultLicenseUri(true)
-            if (!finalDrmLicense.startsWith("data:")) {
-                drmBuilder.setLicenseRequestHeaders(requestHeaders)
+            if (!cleanLicenseUri.startsWith("data:", ignoreCase = true)) {
+                drmBuilder.setLicenseRequestHeaders(licenseHeaders)
             }
             mediaItemBuilder.setDrmConfiguration(drmBuilder.build())
         }
@@ -472,13 +494,47 @@ object StreamPlaybackFactory {
         }
     }
 
+    /** Telusuri rantai `cause` hingga 8 level untuk menemukan error HTTP dari DRM atau upstream. */
+    fun findNestedHttpException(
+        error: Throwable?,
+    ): androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException? {
+        val seen = HashSet<Throwable>()
+        var cur = error
+        var depth = 0
+        while (cur != null && depth < 8 && seen.add(cur)) {
+            if (cur is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                return cur
+            }
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun collectCauseMessages(error: Throwable?): String {
+        val seen = HashSet<Throwable>()
+        val sb = StringBuilder()
+        var cur = error?.cause
+        var depth = 0
+        while (cur != null && depth < 8 && seen.add(cur)) {
+            cur.message?.takeIf { it.isNotBlank() }?.let {
+                if (sb.isNotEmpty()) sb.append(" | ")
+                sb.append(it)
+            }
+            cur = cur.cause
+            depth++
+        }
+        return sb.toString()
+    }
+
     /**
      * Pemetaan error ExoPlayer ke pesan Indonesia yang mudah dipahami user.
      * [activeStreamCount] menambahkan petunjuk pengurangan layar saat decoder hardware penuh.
      */
     fun mapPlaybackError(error: PlaybackException, activeStreamCount: Int = 1): String {
-        val cause = error.cause?.message ?: ""
-        val httpEx = error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+        val causeChain = collectCauseMessages(error)
+        val cause = error.cause?.message ?: causeChain
+        val httpEx = findNestedHttpException(error)
         val httpCode = httpEx?.responseCode ?: 0
         val httpBody = httpEx?.responseBody?.let {
             try { String(it, Charsets.UTF_8) } catch (_: Exception) { "" }
@@ -493,13 +549,15 @@ object StreamPlaybackFactory {
             }
         val isDrmError = error.errorCode in 6001..6099
         val isWidevineL1Required = isDrmError && (
-            cause.contains("ERROR_INSUFFICIENT_SECURITY", ignoreCase = true) ||
-            cause.contains("INSUFFICIENT_SECURITY", ignoreCase = true) ||
-            cause.contains("SECURITY_LEVEL", ignoreCase = true) ||
-            cause.contains("secure decoder", ignoreCase = true) ||
-            WIDEVINE_L1_REGEX.containsMatchIn(cause)
+            causeChain.contains("ERROR_INSUFFICIENT_SECURITY", ignoreCase = true) ||
+            causeChain.contains("INSUFFICIENT_SECURITY", ignoreCase = true) ||
+            causeChain.contains("SECURITY_LEVEL", ignoreCase = true) ||
+            causeChain.contains("secure decoder", ignoreCase = true) ||
+            WIDEVINE_L1_REGEX.containsMatchIn(causeChain)
         )
+        val isDrmUnsupported = error.errorCode == PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED
         val isWidevineProvisioning = error.errorCode == PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED
+        val isDrmLicenseExpired = error.errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED
         val isDrmLicenseFailed = error.errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED
         val isDrmDisallowed = error.errorCode == PlaybackException.ERROR_CODE_DRM_CONTENT_ERROR
 
@@ -513,6 +571,14 @@ object StreamPlaybackFactory {
         return when {
             isAkamaiTokenExpired ->
                 "Token stream sudah kadaluarsa. URL stream perlu diperbarui (token Akamai expired)."
+            isDrmUnsupported ->
+                "Perangkat ini tidak mendukung skema DRM yang dibutuhkan saluran ini (Widevine/PlayReady tidak tersedia)."
+            isDrmLicenseExpired ->
+                "Lisensi DRM telah kadaluarsa. Coba muat ulang saluran atau playlist."
+            isDrmError && (httpCode == 401 || httpCode == 403) ->
+                "Server lisensi DRM menolak permintaan (HTTP $httpCode). Token lisensi mungkin sudah kadaluarsa, coba muat ulang playlist."
+            httpCode == 401 ->
+                "Akses ditolak (HTTP 401 Unauthorized). Token stream mungkin sudah kadaluarsa."
             httpCode == 403 -> {
                 if (httpBody.contains("Content rights blocked", ignoreCase = true) ||
                     httpBody.contains("Channel blocked", ignoreCase = true)) {
