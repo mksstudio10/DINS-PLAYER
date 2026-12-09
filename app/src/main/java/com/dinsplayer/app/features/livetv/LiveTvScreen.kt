@@ -335,17 +335,17 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                         placeholder = { Text(com.dinsplayer.app.core.i18n.S.searchChannels, fontSize = 14.sp, color = TextMuted) },
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
-                            .tvFocusRing(RoundedCornerShape(10.dp))
+                            .tvFocusRing(RoundedCornerShape(10.dp), width = 2.dp)
                             .then(guardModifier),
                         singleLine = true,
+                        textStyle = LocalTextStyle.current.copy(color = TextPrimary, fontSize = 15.sp),
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                         keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
                             finishEditing()
                             focusManager.clearFocus()
                         }),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor   = AccentBlue,
+                            focusedBorderColor   = Color.Transparent,
                             unfocusedBorderColor = DividerColor,
                             focusedTextColor     = TextPrimary,
                             unfocusedTextColor   = TextPrimary,

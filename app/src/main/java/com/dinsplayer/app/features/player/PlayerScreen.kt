@@ -1135,7 +1135,7 @@ fun PlayerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(160.dp)
+                        .height(if (is360Detected || currentVrMode != VrMode.NORMAL) 200.dp else 160.dp)
                         .align(Alignment.BottomCenter)
                         .background(
                             androidx.compose.ui.graphics.Brush.verticalGradient(
@@ -1351,176 +1351,338 @@ fun PlayerScreen(
                         }
                     }
 
-                    if (isLandscape) {
-                        // LANDSCAPE / TV: single unified row with tvFocusRing on every control
-                        val lsCtrlSize = 44.dp
-                        val lsIconSize = 22.dp
+                    if (!isLandscape && (is360Detected || currentVrMode != VrMode.NORMAL)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            // Left: Back (<) + Channel Menu
+                            val modeActive = currentVrMode != VrMode.NORMAL
+                            val modeLabel = if (modeActive) {
+                                currentVrMode.displayTitle(is360Detected)
+                            } else {
+                                "360°"
+                            }
                             Row(
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (modeActive) AccentBlue.copy(alpha = 0.32f)
+                                        else Color.Black.copy(alpha = 0.50f)
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (modeActive) AccentBlue.copy(alpha = 0.75f)
+                                        else Color.White.copy(alpha = 0.20f),
+                                        shape = RoundedCornerShape(50),
+                                    )
+                                    .tvFocusRing(RoundedCornerShape(50))
+                                    .clickable { showVrDialog = true }
+                                    .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                IconButton(
-                                    onClick = {
-                                        Media3Manager.stop()
-                                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                        onBack()
-                                    },
+                                Icon(
+                                    imageVector = Icons.Filled.Vrpano,
+                                    contentDescription = "Mode 360 / Bioskop",
+                                    tint = if (modeActive) AccentBlue else Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = modeLabel,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            if (renderSurface == VrRenderSurface.CINEMA_THEATER) {
+                                Row(
                                     modifier = Modifier
-                                        .size(lsCtrlSize)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.45f))
-                                        .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                        .tvFocusRing(CircleShape)
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.Black.copy(alpha = 0.50f))
+                                        .border(
+                                            width = 1.dp,
+                                            color = Color.White.copy(alpha = 0.20f),
+                                            shape = RoundedCornerShape(50),
+                                        )
+                                        .tvFocusRing(RoundedCornerShape(50))
+                                        .clickable {
+                                            cinemaViewRef?.recenterView()
+                                            lastInteractionTime = System.currentTimeMillis()
+                                        }
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Icon(
-                                        Icons.Filled.ChevronLeft,
-                                        contentDescription = com.dinsplayer.app.core.i18n.S.back,
+                                        imageVector = Icons.Filled.CenterFocusStrong,
+                                        contentDescription = "Pusatkan Layar",
                                         tint = Color.White,
-                                        modifier = Modifier.size(26.dp)
+                                        modifier = Modifier.size(16.dp),
                                     )
-                                }
-
-                                IconButton(
-                                    onClick = { showChannelMenu = !showChannelMenu },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (showChannelMenu) activeMenuBg else pillBg)
-                                        .tvFocusRing(RoundedCornerShape(12.dp))
-                                        .focusRequester(menuFocusRequester)
-                                ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.FormatListBulleted,
-                                        contentDescription = "Menu Saluran",
-                                        tint = if (showChannelMenu) AccentBlue else Color.White,
-                                        modifier = Modifier.size(26.dp)
-                                    )
-                                }
-
-                                if (streamSources.size > 1) {
-                                    ServerSelectorPillButton(
-                                        currentIndex = currentSourceIndex,
-                                        totalCount = streamSources.size,
-                                        isActive = showServerDialog,
-                                        onClick = { showServerDialog = true },
+                                    Text(
+                                        text = "Pusatkan",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
                                     )
                                 }
                             }
+                        }
+                    }
 
-                            // Center: Prev Channel · Play/Pause · Next Channel
+                    if (isLandscape) {
+                        // LANDSCAPE / TV: single unified row with responsive sizing and tvFocusRing
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp),
+                        ) {
+                            val compactLs = maxWidth < 740.dp
+                            val lsCtrlSize = if (compactLs) 38.dp else 44.dp
+                            val lsIconSize = if (compactLs) 19.dp else 22.dp
+                            val lsGap = if (compactLs) 6.dp else 10.dp
+                            val lsMenuSize = if (compactLs) 42.dp else 48.dp
+                            val lsSkipSize = if (compactLs) 40.dp else 46.dp
+                            val lsPlaySize = if (compactLs) 48.dp else 56.dp
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                IconButton(
-                                    onClick = playPrevChannel,
-                                    modifier = Modifier
-                                        .size(46.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (channels.isNotEmpty()) pillBg else pillBg.copy(alpha = 0.5f))
-                                        .tvFocusRing(RoundedCornerShape(12.dp))
+                                // Left: Back (<) + Channel Menu + Server pill + Mode 360/Cinema pill
+                                Row(
+                                    modifier = Modifier.height(lsPlaySize),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(lsGap),
                                 ) {
-                                    Icon(
-                                        Icons.Filled.SkipPrevious,
-                                        contentDescription = "Saluran Sebelumnya",
-                                        tint = Color.White.copy(alpha = if (channels.isNotEmpty()) 1f else 0.4f),
-                                        modifier = Modifier.size(26.dp)
-                                    )
-                                }
-
-                                IconButton(
-                                    onClick = { if (isPlaying) Media3Manager.pause() else Media3Manager.resume() },
-                                    modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(pillBg)
-                                        .tvFocusRing(RoundedCornerShape(14.dp))
-                                        .focusRequester(playPauseFocusRequester)
-                                ) {
-                                    if (playerState is PlayerState.Loading) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(24.dp),
-                                            color = Color.White,
-                                            strokeWidth = 2.5.dp
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                            contentDescription = if (isPlaying) com.dinsplayer.app.core.i18n.S.pause else com.dinsplayer.app.core.i18n.S.play,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(32.dp)
-                                        )
-                                    }
-                                }
-
-                                IconButton(
-                                    onClick = playNextChannel,
-                                    modifier = Modifier
-                                        .size(46.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (channels.isNotEmpty()) pillBg else pillBg.copy(alpha = 0.5f))
-                                        .tvFocusRing(RoundedCornerShape(12.dp))
-                                ) {
-                                    Icon(
-                                        Icons.Filled.SkipNext,
-                                        contentDescription = "Saluran Berikutnya",
-                                        tint = Color.White.copy(alpha = if (channels.isNotEmpty()) 1f else 0.4f),
-                                        modifier = Modifier.size(26.dp)
-                                    )
-                                }
-                            }
-
-                            // Right: Utilities (Aspect ratio, VR, Lock, PiP, Settings)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                IconButton(
-                                    onClick = { aspectRatioIndex = (aspectRatioIndex + 1) % aspectRatioCycle.size },
-                                    modifier = Modifier
-                                        .size(lsCtrlSize)
-                                        .clip(CircleShape)
-                                        .background(ctrlBg)
-                                        .tvFocusRing(CircleShape)
-                                ) {
-                                    Icon(
-                                        Icons.Filled.AspectRatio,
-                                        contentDescription = "Rasio: ${aspectRatioLabels[aspectRatioIndex]}",
-                                        tint = AccentBlue,
-                                        modifier = Modifier.size(lsIconSize)
-                                    )
-                                }
-
-                                if (is360Detected || currentVrMode != VrMode.NORMAL) {
                                     IconButton(
-                                        onClick = { showVrDialog = true },
+                                        onClick = {
+                                            Media3Manager.stop()
+                                            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                            onBack()
+                                        },
                                         modifier = Modifier
                                             .size(lsCtrlSize)
                                             .clip(CircleShape)
-                                            .background(if (currentVrMode != VrMode.NORMAL) AccentBlue.copy(alpha = 0.35f) else ctrlBg)
+                                            .background(Color.Black.copy(alpha = 0.45f))
+                                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
                                             .tvFocusRing(CircleShape)
                                     ) {
                                         Icon(
-                                            Icons.Filled.Vrpano,
-                                            contentDescription = "Mode 360 / Bioskop",
-                                            tint = if (currentVrMode != VrMode.NORMAL) AccentBlue else Color.White,
-                                            modifier = Modifier.size(lsIconSize)
+                                            Icons.Filled.ChevronLeft,
+                                            contentDescription = com.dinsplayer.app.core.i18n.S.back,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(26.dp)
                                         )
+                                    }
+
+                                    IconButton(
+                                        onClick = { showChannelMenu = !showChannelMenu },
+                                        modifier = Modifier
+                                            .size(lsMenuSize)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (showChannelMenu) activeMenuBg else pillBg)
+                                            .tvFocusRing(RoundedCornerShape(12.dp))
+                                            .focusRequester(menuFocusRequester)
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.FormatListBulleted,
+                                            contentDescription = "Menu Saluran",
+                                            tint = if (showChannelMenu) AccentBlue else Color.White,
+                                            modifier = Modifier.size(if (compactLs) 22.dp else 26.dp)
+                                        )
+                                    }
+
+                                    if (streamSources.size > 1) {
+                                        ServerSelectorPillButton(
+                                            currentIndex = currentSourceIndex,
+                                            totalCount = streamSources.size,
+                                            isActive = showServerDialog,
+                                            onClick = { showServerDialog = true },
+                                        )
+                                    }
+
+                                    if (is360Detected || currentVrMode != VrMode.NORMAL) {
+                                        val modeActive = currentVrMode != VrMode.NORMAL
+                                        Row(
+                                            modifier = Modifier
+                                                .height(lsCtrlSize)
+                                                .clip(RoundedCornerShape(50))
+                                                .background(
+                                                    if (modeActive) AccentBlue.copy(alpha = 0.32f)
+                                                    else ctrlBg
+                                                )
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = if (modeActive) AccentBlue.copy(alpha = 0.75f)
+                                                    else Color.White.copy(alpha = 0.20f),
+                                                    shape = RoundedCornerShape(50),
+                                                )
+                                                .tvFocusRing(RoundedCornerShape(50))
+                                                .clickable { showVrDialog = true }
+                                                .padding(horizontal = if (compactLs) 10.dp else 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Vrpano,
+                                                contentDescription = "Mode 360 / Bioskop",
+                                                tint = if (modeActive) AccentBlue else Color.White,
+                                                modifier = Modifier.size(if (compactLs) 16.dp else 18.dp),
+                                            )
+                                            Text(
+                                                text = currentVrMode.compactLabel(is360Detected),
+                                                color = Color.White,
+                                                fontSize = if (compactLs) 11.sp else 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
 
-                                if (renderSurface == VrRenderSurface.CINEMA_THEATER) {
+                                // Center: Optional Pusatkan pill directly above Play/Pause + Prev · Play/Pause · Next
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (renderSurface == VrRenderSurface.CINEMA_THEATER) {
+                                        Row(
+                                            modifier = Modifier
+                                                .height(32.dp)
+                                                .clip(RoundedCornerShape(50))
+                                                .background(Color.Black.copy(alpha = 0.50f))
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = Color.White.copy(alpha = 0.20f),
+                                                    shape = RoundedCornerShape(50),
+                                                )
+                                                .tvFocusRing(RoundedCornerShape(50))
+                                                .clickable {
+                                                    cinemaViewRef?.recenterView()
+                                                    lastInteractionTime = System.currentTimeMillis()
+                                                }
+                                                .padding(horizontal = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.CenterFocusStrong,
+                                                contentDescription = "Pusatkan Layar",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Text(
+                                                text = "Pusatkan",
+                                                color = Color.White,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.height(lsPlaySize),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(if (compactLs) 10.dp else 14.dp),
+                                    ) {
+                                        IconButton(
+                                            onClick = playPrevChannel,
+                                            modifier = Modifier
+                                                .size(lsSkipSize)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(if (channels.isNotEmpty()) pillBg else pillBg.copy(alpha = 0.5f))
+                                                .tvFocusRing(RoundedCornerShape(12.dp))
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.SkipPrevious,
+                                                contentDescription = "Saluran Sebelumnya",
+                                                tint = Color.White.copy(alpha = if (channels.isNotEmpty()) 1f else 0.4f),
+                                                modifier = Modifier.size(if (compactLs) 22.dp else 26.dp)
+                                            )
+                                        }
+
+                                        IconButton(
+                                            onClick = { if (isPlaying) Media3Manager.pause() else Media3Manager.resume() },
+                                            modifier = Modifier
+                                                .size(lsPlaySize)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(pillBg)
+                                                .tvFocusRing(RoundedCornerShape(14.dp))
+                                                .focusRequester(playPauseFocusRequester)
+                                        ) {
+                                            if (playerState is PlayerState.Loading) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(24.dp),
+                                                    color = Color.White,
+                                                    strokeWidth = 2.5.dp
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                                    contentDescription = if (isPlaying) com.dinsplayer.app.core.i18n.S.pause else com.dinsplayer.app.core.i18n.S.play,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(if (compactLs) 28.dp else 32.dp)
+                                                )
+                                            }
+                                        }
+
+                                        IconButton(
+                                            onClick = playNextChannel,
+                                            modifier = Modifier
+                                                .size(lsSkipSize)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(if (channels.isNotEmpty()) pillBg else pillBg.copy(alpha = 0.5f))
+                                                .tvFocusRing(RoundedCornerShape(12.dp))
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.SkipNext,
+                                                contentDescription = "Saluran Berikutnya",
+                                                tint = Color.White.copy(alpha = if (channels.isNotEmpty()) 1f else 0.4f),
+                                                modifier = Modifier.size(if (compactLs) 22.dp else 26.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Right: Utilities (Aspect ratio, Lock, PiP, Multi TV, Settings, FullscreenExit)
+                                Row(
+                                    modifier = Modifier.height(lsPlaySize),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(lsGap),
+                                ) {
+                                    IconButton(
+                                        onClick = { aspectRatioIndex = (aspectRatioIndex + 1) % aspectRatioCycle.size },
+                                        modifier = Modifier
+                                            .size(lsCtrlSize)
+                                            .clip(CircleShape)
+                                            .background(ctrlBg)
+                                            .tvFocusRing(CircleShape)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.AspectRatio,
+                                            contentDescription = "Rasio: ${aspectRatioLabels[aspectRatioIndex]}",
+                                            tint = AccentBlue,
+                                            modifier = Modifier.size(lsIconSize)
+                                        )
+                                    }
+
                                     IconButton(
                                         onClick = {
-                                            cinemaViewRef?.recenterView()
+                                            isLocked = true
+                                            showControls = false
+                                            showUnlock = true
                                             lastInteractionTime = System.currentTimeMillis()
                                         },
                                         modifier = Modifier
@@ -1530,14 +1692,112 @@ fun PlayerScreen(
                                             .tvFocusRing(CircleShape)
                                     ) {
                                         Icon(
-                                            Icons.Filled.CenterFocusStrong,
-                                            contentDescription = "Pusatkan Layar",
+                                            Icons.Filled.Lock,
+                                            contentDescription = com.dinsplayer.app.core.i18n.S.lockScreen,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(lsIconSize)
+                                        )
+                                    }
+
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                                        IconButton(
+                                            onClick = {
+                                                try {
+                                                    activity?.enterPictureInPictureMode(
+                                                        PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+                                                    )
+                                                } catch (e: Exception) {
+                                                    e.printStackTrace()
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .size(lsCtrlSize)
+                                                .clip(CircleShape)
+                                                .background(ctrlBg)
+                                                .tvFocusRing(CircleShape)
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.PictureInPictureAlt,
+                                                contentDescription = "PiP",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(lsIconSize)
+                                            )
+                                        }
+                                    }
+
+                                    // Multi TV - hanya tampil saat Live TV aktif
+                                    if (isLiveTvMultiEligible) {
+                                        IconButton(
+                                            onClick = openMultiViewFromPlayer,
+                                            modifier = Modifier
+                                                .size(lsCtrlSize)
+                                                .clip(CircleShape)
+                                                .background(ctrlBg)
+                                                .tvFocusRing(CircleShape)
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Dashboard,
+                                                contentDescription = "Multi TV",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(lsIconSize)
+                                            )
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = { showSettings = !showSettings },
+                                        modifier = Modifier
+                                            .size(lsCtrlSize)
+                                            .clip(CircleShape)
+                                            .background(ctrlBg)
+                                            .tvFocusRing(CircleShape)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Settings,
+                                            contentDescription = com.dinsplayer.app.core.i18n.S.navSettings,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(lsIconSize)
+                                        )
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                        },
+                                        modifier = Modifier
+                                            .size(lsCtrlSize)
+                                            .clip(CircleShape)
+                                            .background(ctrlBg)
+                                            .tvFocusRing(CircleShape)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.FullscreenExit,
+                                            contentDescription = "Keluar Layar Penuh",
                                             tint = Color.White,
                                             modifier = Modifier.size(lsIconSize)
                                         )
                                     }
                                 }
-
+                            }
+                        }
+                    } else {
+                        // Row 1: utility icons (centered, responsive gap, capped without 360 overflow)
+                        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                            val compactPortrait = maxWidth < 340.dp
+                            val pCtrlSize = if (compactPortrait) 38.dp else ctrlSize
+                            val pIconSize = if (compactPortrait) 19.dp else iconSize
+                            val pGap = if (compactPortrait) 10.dp else 14.dp
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(pGap, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(
+                                    onClick = { aspectRatioIndex = (aspectRatioIndex + 1) % aspectRatioCycle.size },
+                                    modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
+                                ) {
+                                    Icon(Icons.Filled.AspectRatio, aspectRatioLabels[aspectRatioIndex], tint = AccentBlue, modifier = Modifier.size(pIconSize))
+                                }
                                 IconButton(
                                     onClick = {
                                         isLocked = true
@@ -1545,20 +1805,10 @@ fun PlayerScreen(
                                         showUnlock = true
                                         lastInteractionTime = System.currentTimeMillis()
                                     },
-                                    modifier = Modifier
-                                        .size(lsCtrlSize)
-                                        .clip(CircleShape)
-                                        .background(ctrlBg)
-                                        .tvFocusRing(CircleShape)
+                                    modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
                                 ) {
-                                    Icon(
-                                        Icons.Filled.Lock,
-                                        contentDescription = com.dinsplayer.app.core.i18n.S.lockScreen,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(lsIconSize)
-                                    )
+                                    Icon(Icons.Filled.Lock, "Kunci", tint = Color.White, modifier = Modifier.size(pIconSize))
                                 }
-
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
                                     IconButton(
                                         onClick = {
@@ -1570,165 +1820,32 @@ fun PlayerScreen(
                                                 e.printStackTrace()
                                             }
                                         },
-                                        modifier = Modifier
-                                            .size(lsCtrlSize)
-                                            .clip(CircleShape)
-                                            .background(ctrlBg)
-                                            .tvFocusRing(CircleShape)
+                                        modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
                                     ) {
-                                        Icon(
-                                            Icons.Filled.PictureInPictureAlt,
-                                            contentDescription = "PiP",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(lsIconSize)
-                                        )
+                                        Icon(Icons.Filled.PictureInPictureAlt, "PiP", tint = Color.White, modifier = Modifier.size(pIconSize))
                                     }
                                 }
-
                                 // Multi TV - hanya tampil saat Live TV aktif
                                 if (isLiveTvMultiEligible) {
                                     IconButton(
                                         onClick = openMultiViewFromPlayer,
-                                        modifier = Modifier
-                                            .size(lsCtrlSize)
-                                            .clip(CircleShape)
-                                            .background(ctrlBg)
-                                            .tvFocusRing(CircleShape)
+                                        modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
                                     ) {
-                                        Icon(
-                                            Icons.Filled.Dashboard,
-                                            contentDescription = "Multi TV",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(lsIconSize)
-                                        )
+                                        Icon(Icons.Filled.Dashboard, "Multi TV", tint = Color.White, modifier = Modifier.size(pIconSize))
                                     }
                                 }
-
                                 IconButton(
                                     onClick = { showSettings = !showSettings },
-                                    modifier = Modifier
-                                        .size(lsCtrlSize)
-                                        .clip(CircleShape)
-                                        .background(ctrlBg)
-                                        .tvFocusRing(CircleShape)
+                                    modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
                                 ) {
-                                    Icon(
-                                        Icons.Filled.Settings,
-                                        contentDescription = com.dinsplayer.app.core.i18n.S.navSettings,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(lsIconSize)
-                                    )
+                                    Icon(Icons.Filled.Settings, "Setelan", tint = Color.White, modifier = Modifier.size(pIconSize))
                                 }
-
                                 IconButton(
-                                    onClick = {
-                                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                    },
-                                    modifier = Modifier
-                                        .size(lsCtrlSize)
-                                        .clip(CircleShape)
-                                        .background(ctrlBg)
-                                        .tvFocusRing(CircleShape)
+                                    onClick = { activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE },
+                                    modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
                                 ) {
-                                    Icon(
-                                        Icons.Filled.FullscreenExit,
-                                        contentDescription = "Keluar Layar Penuh",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(lsIconSize)
-                                    )
+                                    Icon(Icons.Filled.Fullscreen, "Layar Penuh", tint = Color.White, modifier = Modifier.size(pIconSize))
                                 }
-                            }
-                        }
-                    } else {
-                        // Row 1: utility icons (centered, grouped)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            IconButton(
-                                onClick = { aspectRatioIndex = (aspectRatioIndex + 1) % aspectRatioCycle.size },
-                                modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                            ) {
-                                Icon(Icons.Filled.AspectRatio, aspectRatioLabels[aspectRatioIndex], tint = AccentBlue, modifier = Modifier.size(iconSize))
-                            }
-                            if (is360Detected || currentVrMode != VrMode.NORMAL) {
-                                Spacer(Modifier.width(14.dp))
-                                IconButton(
-                                    onClick = { showVrDialog = true },
-                                    modifier = Modifier.size(ctrlSize).clip(CircleShape)
-                                        .background(if (currentVrMode != VrMode.NORMAL) AccentBlue.copy(alpha = 0.35f) else ctrlBg)
-                                        .tvFocusRing(CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.Vrpano, "Mode 360 / Bioskop", tint = if (currentVrMode != VrMode.NORMAL) AccentBlue else Color.White, modifier = Modifier.size(iconSize))
-                                }
-                            }
-                            if (renderSurface == VrRenderSurface.CINEMA_THEATER) {
-                                Spacer(Modifier.width(14.dp))
-                                IconButton(
-                                    onClick = {
-                                        cinemaViewRef?.recenterView()
-                                        lastInteractionTime = System.currentTimeMillis()
-                                    },
-                                    modifier = Modifier.size(ctrlSize).clip(CircleShape)
-                                        .background(ctrlBg)
-                                        .tvFocusRing(CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.CenterFocusStrong, "Pusatkan Layar", tint = Color.White, modifier = Modifier.size(iconSize))
-                                }
-                            }
-                            Spacer(Modifier.width(14.dp))
-                            IconButton(
-                                onClick = {
-                                    isLocked = true
-                                    showControls = false
-                                    showUnlock = true
-                                    lastInteractionTime = System.currentTimeMillis()
-                                },
-                                modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                            ) {
-                                Icon(Icons.Filled.Lock, "Kunci", tint = Color.White, modifier = Modifier.size(iconSize))
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-                                Spacer(Modifier.width(14.dp))
-                                IconButton(
-                                    onClick = {
-                                        try {
-                                            activity?.enterPictureInPictureMode(
-                                                PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
-                                            )
-                                        } catch (e: Exception) {
-                                            e.printStackTrace()
-                                        }
-                                    },
-                                    modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.PictureInPictureAlt, "PiP", tint = Color.White, modifier = Modifier.size(iconSize))
-                                }
-                            }
-                            Spacer(Modifier.width(14.dp))
-                            // Multi TV - hanya tampil saat Live TV aktif
-                            if (isLiveTvMultiEligible) {
-                                IconButton(
-                                    onClick = openMultiViewFromPlayer,
-                                    modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.Dashboard, "Multi TV", tint = Color.White, modifier = Modifier.size(iconSize))
-                                }
-                                Spacer(Modifier.width(14.dp))
-                            }
-                            IconButton(
-                                onClick = { showSettings = !showSettings },
-                                modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                            ) {
-                                Icon(Icons.Filled.Settings, "Setelan", tint = Color.White, modifier = Modifier.size(iconSize))
-                            }
-                            Spacer(Modifier.width(14.dp))
-                            IconButton(
-                                onClick = { activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE },
-                                modifier = Modifier.size(ctrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                            ) {
-                                Icon(Icons.Filled.Fullscreen, "Layar Penuh", tint = Color.White, modifier = Modifier.size(iconSize))
                             }
                         }
                         

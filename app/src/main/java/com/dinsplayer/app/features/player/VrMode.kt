@@ -44,6 +44,13 @@ enum class VrMode(
         }
     }
 
+    fun compactLabel(is360Detected: Boolean): String = when (this) {
+        NORMAL -> if (is360Detected) "360°" else "2D"
+        TOUCH -> if (is360Detected) "360° Sentuh" else "Sentuh"
+        MOTION -> if (is360Detected) "360° Sensor" else "Sensor"
+        VR_SPLIT -> if (is360Detected) "VR Split" else "VR Box"
+    }
+
     fun displayDescription(is360Detected: Boolean): String = if (is360Detected) {
         description
     } else {
