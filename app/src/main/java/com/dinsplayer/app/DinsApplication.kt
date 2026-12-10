@@ -13,7 +13,6 @@ import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.dinsplayer.app.core.epg.EpgManager
-import com.dinsplayer.app.core.network.LiveTvChannelCache
 import com.dinsplayer.app.core.network.SharedHttpClient
 import com.dinsplayer.app.core.schedule.SleepScheduleManager
 
@@ -79,7 +78,6 @@ class DinsApplication : Application(), ImageLoaderFactory {
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
             EpgManager.clearNormCache()
-            LiveTvChannelCache.clear()
         }
     }
 
@@ -88,6 +86,5 @@ class DinsApplication : Application(), ImageLoaderFactory {
         runCatching { Coil.imageLoader(this).memoryCache?.clear() }
         SharedHttpClient.evictIdleConnections()
         EpgManager.clearNormCache()
-        LiveTvChannelCache.clear()
     }
 }

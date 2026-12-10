@@ -365,7 +365,6 @@ object Media3Manager {
             return null
         }
         if (refreshedChannels.isEmpty()) return null
-        com.dinsplayer.app.core.network.LiveTvChannelCache.clear()
 
         val currentChannelId = _activeChannelId.value
         val currentTvgId = _activeChannels.value

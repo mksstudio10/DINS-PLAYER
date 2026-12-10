@@ -200,7 +200,6 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
             groups = emptyList()
             errorMessage = ""
             loadingMessage = ""
-            com.dinsplayer.app.core.network.LiveTvChannelCache.clear()
             Media3Manager.setActiveChannels(emptyList())
             Media3Manager.setActivePlaylist(null)
             Media3Manager.setActivePlaylistProtected(false)
@@ -209,20 +208,6 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
 
         val targetPlaylist = activePlaylist
         val isProtected = com.dinsplayer.app.core.network.PlaylistProtection.isProtected(targetPlaylist)
-
-        com.dinsplayer.app.core.network.LiveTvChannelCache.get(reloadKey)?.let { cached ->
-            channels = cached.channels
-            channelItems = cached.items
-            groups = cached.groups
-            if (selectedGroup !in cached.groups) selectedGroup = "Semua"
-            errorMessage = ""
-            loadingMessage = ""
-            isLoading = false
-            Media3Manager.setActiveChannels(cached.items)
-            Media3Manager.setActivePlaylist(targetPlaylist)
-            Media3Manager.setActivePlaylistProtected(isProtected)
-            return@LaunchedEffect
-        }
 
         isLoading = true
         errorMessage = ""
@@ -246,15 +231,6 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
             val resolvedGroups = listOf("Semua") + uniqueGroups
             channels = fetchedChannels
             channelItems = fetchedItems
-            com.dinsplayer.app.core.network.LiveTvChannelCache.put(
-                com.dinsplayer.app.core.network.LiveTvChannelCache.Entry(
-                    reloadKey = reloadKey,
-                    channels = fetchedChannels,
-                    items = fetchedItems,
-                    groups = resolvedGroups,
-                    loadedAtMs = System.currentTimeMillis(),
-                )
-            )
             // Push channel list to Media3Manager so PlayerScreen can use it for in-player menu
             Media3Manager.setActiveChannels(fetchedItems)
             Media3Manager.setActivePlaylist(targetPlaylist)
