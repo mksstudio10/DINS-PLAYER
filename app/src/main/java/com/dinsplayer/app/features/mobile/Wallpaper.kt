@@ -169,8 +169,16 @@ fun AppWallpaper(modifier: Modifier = Modifier) {
         if (model == null) {
             Box(Modifier.fillMaxSize().background(BgBase))
         } else {
+            val imageRequest = remember(model, context) {
+                coil.request.ImageRequest.Builder(context)
+                    .data(model)
+                    .size(1280, 1280)
+                    .allowRgb565(true)
+                    .crossfade(false)
+                    .build()
+            }
             AsyncImage(
-                model = model,
+                model = imageRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 onError = {

@@ -69,6 +69,8 @@ import com.dinsplayer.app.features.player.PlayerScreen
 import com.dinsplayer.app.ui.theme.*
 import androidx.datastore.preferences.core.edit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -118,10 +120,19 @@ fun LokalScreen(
     // View mode and sort order live in DataStore, not in remember{}: AnimatedContent in
     // MobileAppScreen drops this composable when the user switches tabs, so local state
     // died and every return to the tab reset the list to List view / Date order.
-    val settingsPrefs by context.settingsDataStore.data
-        .collectAsState(initial = androidx.datastore.preferences.core.emptyPreferences())
-    val isGridMode = settingsPrefs[com.dinsplayer.app.data.KEY_LOKAL_GRID] ?: false
-    val sortMode = settingsPrefs[com.dinsplayer.app.data.KEY_LOKAL_SORT] ?: 0 // 0: Date, 1: Name, 2: Size
+    val lokalPrefsFlow = remember(context) {
+        context.settingsDataStore.data
+            .map { prefs ->
+                Pair(
+                    prefs[com.dinsplayer.app.data.KEY_LOKAL_GRID] ?: false,
+                    prefs[com.dinsplayer.app.data.KEY_LOKAL_SORT] ?: 0,
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val lokalUiPrefs by lokalPrefsFlow.collectAsState(initial = Pair(false, 0))
+    val isGridMode = lokalUiPrefs.first
+    val sortMode = lokalUiPrefs.second // 0: Date, 1: Name, 2: Size
     val settingsScope = rememberCoroutineScope()
     var videoToDelete by remember { mutableStateOf<VideoFile?>(null) }
     var refreshTrigger by remember { mutableIntStateOf(0) }

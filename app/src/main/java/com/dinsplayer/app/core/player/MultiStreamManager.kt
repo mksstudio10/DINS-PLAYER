@@ -474,10 +474,10 @@ object MultiStreamManager {
             context,
             cap720p = _cap720p.value && populatedCount >= 2
         )
-        // Profil buffer ringan per slot: 8s / 24MB tanpa backBuffer agar 4 stream stabil tanpa OOM
+        // Profil buffer adaptif per slot tanpa backBuffer agar 4 stream stabil tanpa OOM
         val loadControl = StreamPlaybackFactory.createDefaultLoadControl(
             maxBufferMs = 8_000,
-            targetBufferBytes = 24 * 1024 * 1024,
+            targetBufferBytes = StreamPlaybackFactory.adaptiveMultiSlotBufferBytes(context, MAX_SLOTS),
             minBufferMs = 3_000,
             bufferForPlaybackMs = 1_500,
             bufferForPlaybackAfterRebufferMs = 2_500,
@@ -562,7 +562,9 @@ object MultiStreamManager {
         cancelSlotFallback(slotIndex)
         slotSourceIndices[slotIndex] = 0
         slotDrmRetries[slotIndex] = 0
+        val oldDrmProvider = drmProviders[slotIndex]
         drmProviders[slotIndex] = null
+        (oldDrmProvider as? BoundedDrmSessionManagerProvider)?.releaseAll()
         updateSlot(slotIndex) { MultiSlotState(slotIndex) }
         runOnMain {
             players[slotIndex]?.let { oldPlayer ->

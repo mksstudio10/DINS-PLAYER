@@ -12,7 +12,7 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
-import com.dinsplayer.app.core.network.FallbackDns
+import com.dinsplayer.app.core.network.SharedHttpClient
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
 
 /** Hasil pembuatan MediaSource siap pakai beserta format dan URL teresolusi. */
@@ -79,52 +79,75 @@ object StreamPlaybackFactory {
     )
 
     private val apiResolveClient: okhttp3.OkHttpClient by lazy {
-        FallbackDns.configure(
-            okhttp3.OkHttpClient.Builder()
-                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .followRedirects(false)
-                .followSslRedirects(false)
-        ).build()
+        SharedHttpClient.newBuilder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
     }
 
     fun createBaseOkHttpClient(): okhttp3.OkHttpClient =
-        FallbackDns.configure(
-            okhttp3.OkHttpClient.Builder()
-                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .retryOnConnectionFailure(true)
-                .connectionSpecs(tlsSpecs)
-        ).build()
+        SharedHttpClient.newBuilder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .connectionSpecs(tlsSpecs)
+            .build()
 
     fun createDrmProvider(okHttpClient: okhttp3.OkHttpClient): androidx.media3.exoplayer.drm.DrmSessionManagerProvider {
         val defaultHttpFactory = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(okHttpClient)
         val defaultDrmProvider = androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider()
         defaultDrmProvider.setDrmHttpDataSourceFactory(defaultHttpFactory)
+        return BoundedDrmSessionManagerProvider(defaultDrmProvider)
+    }
 
-        return object : androidx.media3.exoplayer.drm.DrmSessionManagerProvider {
-            private val lock = Any()
-            // Keyed by license URI agar kunci ClearKey tiap channel tidak tertukar
-            private val cache = HashMap<String, androidx.media3.exoplayer.drm.DrmSessionManager>()
+    internal fun computeMultiSlotBufferBytes(
+        heapLimitMb: Int,
+        isLowRamDevice: Boolean,
+        slotCount: Int = 4,
+    ): Int {
+        val minBytes = 6 * 1024 * 1024
+        val perSlotByHeap = (heapLimitMb.coerceAtLeast(0).toLong() * 1024L * 1024L / 3L / slotCount.coerceAtLeast(1))
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val ceiling = if (isLowRamDevice) 8 * 1024 * 1024 else 20 * 1024 * 1024
+        return perSlotByHeap.coerceIn(minBytes, ceiling)
+    }
 
-            override fun get(mediaItem: MediaItem): androidx.media3.exoplayer.drm.DrmSessionManager {
-                val drmConfig = mediaItem.localConfiguration?.drmConfiguration
-                val uri = if (drmConfig?.scheme == androidx.media3.common.C.CLEARKEY_UUID) {
-                    drmConfig.licenseUri?.toString() ?: ""
-                } else ""
-                if (uri.isEmpty()) return defaultDrmProvider.get(mediaItem)
-                synchronized(lock) {
-                    cache[uri]?.let { return it }
-                    buildClearKeyDrmSessionManager(uri)?.let { manager ->
-                        cache[uri] = manager
-                        return manager
-                    }
-                }
-                return defaultDrmProvider.get(mediaItem)
-            }
-        }
+    fun adaptiveMultiSlotBufferBytes(context: Context, slotCount: Int = 4): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        return computeMultiSlotBufferBytes(
+            heapLimitMb = am?.memoryClass ?: 128,
+            isLowRamDevice = am?.isLowRamDevice ?: false,
+            slotCount = slotCount,
+        )
+    }
+
+    /**
+     * Batas byte buffer ExoPlayer mengikuti heap aplikasi: sepertiga heap, minimal 24 MB,
+     * maksimal [maxBytes], dan 32 MB pada perangkat RAM rendah. Nilai tetap 128 MB berisiko
+     * OutOfMemory pada Android TV box dengan heap 128-192 MB saat buffer 64 detik dipilih.
+     */
+    internal fun computeTargetBufferBytes(
+        heapLimitMb: Int,
+        isLowRamDevice: Boolean,
+        maxBytes: Int = 128 * 1024 * 1024,
+    ): Int {
+        val minBytes = 24 * 1024 * 1024
+        val byHeap = (heapLimitMb.coerceAtLeast(0).toLong() * 1024L * 1024L / 3L)
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val ceiling = if (isLowRamDevice) minOf(maxBytes, 32 * 1024 * 1024) else maxBytes
+        return byHeap.coerceIn(minBytes, ceiling.coerceAtLeast(minBytes))
+    }
+
+    fun adaptiveTargetBufferBytes(context: Context): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        return computeTargetBufferBytes(
+            heapLimitMb = am?.memoryClass ?: 128,
+            isLowRamDevice = am?.isLowRamDevice ?: false,
+        )
     }
 
     fun createDefaultLoadControl(
@@ -748,5 +771,48 @@ internal class AudioThroughFfmpegRenderersFactory(
             enableDecoderFallback, audioSink, eventHandler, eventListener, out
         )
         out.add(0, FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
+    }
+}
+
+@androidx.media3.common.util.UnstableApi
+internal class BoundedDrmSessionManagerProvider(
+    private val defaultProvider: androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider,
+    private val maxEntries: Int = 8,
+) : androidx.media3.exoplayer.drm.DrmSessionManagerProvider {
+
+    private val lock = Any()
+    private val cache = object : LinkedHashMap<String, androidx.media3.exoplayer.drm.DrmSessionManager>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, androidx.media3.exoplayer.drm.DrmSessionManager>?
+        ): Boolean {
+            if (size <= maxEntries) return false
+            eldest?.value?.let { evicted -> runCatching { evicted.release() } }
+            return true
+        }
+    }
+
+    override fun get(mediaItem: MediaItem): androidx.media3.exoplayer.drm.DrmSessionManager {
+        val drmConfig = mediaItem.localConfiguration?.drmConfiguration
+        val uri = if (drmConfig?.scheme == androidx.media3.common.C.CLEARKEY_UUID) {
+            drmConfig.licenseUri?.toString() ?: ""
+        } else ""
+        if (uri.isEmpty()) return defaultProvider.get(mediaItem)
+        synchronized(lock) {
+            cache[uri]?.let { return it }
+            StreamPlaybackFactory.buildClearKeyDrmSessionManager(uri)?.let { manager ->
+                cache[uri] = manager
+                return manager
+            }
+        }
+        return defaultProvider.get(mediaItem)
+    }
+
+    fun releaseAll() {
+        val managers: List<androidx.media3.exoplayer.drm.DrmSessionManager>
+        synchronized(lock) {
+            managers = cache.values.toList()
+            cache.clear()
+        }
+        managers.forEach { manager -> runCatching { manager.release() } }
     }
 }

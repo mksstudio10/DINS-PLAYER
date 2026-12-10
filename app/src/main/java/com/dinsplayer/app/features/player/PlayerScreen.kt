@@ -78,9 +78,13 @@ import com.dinsplayer.app.ui.theme.AccentBlue
 import com.dinsplayer.app.ui.theme.BgDialog
 import com.dinsplayer.app.ui.theme.ElectricBlue
 import com.dinsplayer.app.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.activity.compose.BackHandler
 import android.app.PictureInPictureParams
 import android.os.Build
@@ -134,7 +138,6 @@ fun PlayerScreen(
     val qScrollState     = rememberScrollState()
     var activeTab        by remember { mutableIntStateOf(0) }
 
-    var currentPosition  by remember { mutableLongStateOf(0L) }
     var duration         by remember { mutableLongStateOf(0L) }
     var isLive           by remember { mutableStateOf(false) }
     var isMuted          by remember { mutableStateOf(false) }
@@ -142,7 +145,6 @@ fun PlayerScreen(
     val configuration    = LocalConfiguration.current
     val isLandscape      = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     
-    var clockText        by remember { mutableStateOf("") }
     // Aspect ratio cycles: FIT → FILL → ZOOM
     val aspectRatioCycle = listOf(
         AspectRatioFrameLayout.RESIZE_MODE_FIT,
@@ -463,31 +465,22 @@ fun PlayerScreen(
         }
     }
 
-    // Update clock every second
-    // The clock is only drawn with the controls, so tick only while they are visible
-    // instead of recomposing every second under a playing video.
-    LaunchedEffect(showControls) {
-        if (!showControls) return@LaunchedEffect
-        val days   = arrayOf("Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab")
-        val months = arrayOf("Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des")
-        while (coroutineContext.isActive) {
-            val now   = java.time.LocalDateTime.now()
-            val day   = days[now.dayOfWeek.value % 7]        // Mon=1..Sun=7 → index 1..0
-            val month = months[now.monthValue - 1]
-            clockText = "%s, %02d %s %04d | %02d:%02d:%02d".format(
-                day, now.dayOfMonth, month, now.year,
-                now.hour, now.minute, now.second
-            )
-            delay(1000L)
-        }
-    }
-
     val scope = rememberCoroutineScope()
-    val playerPrefsState by context.settingsDataStore.data.collectAsState(initial = null)
-    val seenTutorialTabs = playerPrefsState?.get(KEY_SEEN_TUTORIAL_TABS) ?: emptySet()
+    val playerPrefsFlow = remember(context) {
+        context.settingsDataStore.data
+            .map { prefs ->
+                Pair(
+                    prefs[KEY_INITIAL_SETUP_DONE] ?: false,
+                    prefs[KEY_SEEN_TUTORIAL_TABS] ?: emptySet(),
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val playerPrefsSnapshot by playerPrefsFlow.collectAsState(initial = null)
+    val seenTutorialTabs = playerPrefsSnapshot?.second ?: emptySet()
     val showPlayerTutorial = shouldShowPlayerTutorial(
-        prefsLoaded = playerPrefsState != null,
-        initialSetupDone = playerPrefsState?.get(KEY_INITIAL_SETUP_DONE) ?: false,
+        prefsLoaded = playerPrefsSnapshot != null,
+        initialSetupDone = playerPrefsSnapshot?.first ?: false,
         seenKeys = seenTutorialTabs,
         isPipMode = isPipMode,
         hasBlockingOverlay = showChannelMenu || showSettings || showVrDialog || showServerDialog || isLocked,
@@ -547,19 +540,16 @@ fun PlayerScreen(
         }
     }
 
-    // Poll ExoPlayer position only while controls need it; 360° metadata is tracked by trackListener.
-    LaunchedEffect(Unit) {
+    // Track live vs VOD status cleanly; VOD seek progress polls only inside PlayerVodSeekBar when controls are visible.
+    LaunchedEffect(showControls) {
         while (coroutineContext.isActive) {
             val player = Media3Manager.getPlayer()
             if (player != null) {
                 val live = player.isCurrentMediaItemLive
                 isLive = live
-                duration = player.duration.coerceAtLeast(0L)
-                if (showControls && !live && !isScrubbing) {
-                    currentPosition = player.currentPosition.coerceAtLeast(0L)
-                }
+                duration = if (live) 0L else player.duration.coerceAtLeast(0L)
             }
-            delay(if (showControls || showSettings || showChannelMenu) 500L else 1500L)
+            delay(if (showControls) 1000L else 2500L)
         }
     }
 
@@ -1152,14 +1142,8 @@ fun PlayerScreen(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                         .align(Alignment.TopCenter),
                 ) {
-                    // Clock centered
-                    Text(
-                        text = clockText,
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.align(Alignment.Center),
-                    )
+                    // Clock centered (isolated composable so 1s ticks never recompose the full player overlay)
+                    PlayerClockText(modifier = Modifier.align(Alignment.Center))
                 }
 
                 // LIVE dot (top-left) & Channel Title & EPG Schedule (with '<' button to the left in Portrait mode)
@@ -1284,71 +1268,14 @@ fun PlayerScreen(
                     val ctrlSize   = 40.dp
                     val iconSize   = 20.dp
 
-                    // VOD progress bar (portrait and landscape)
+                    // VOD progress bar (portrait and landscape, isolated state so 500ms ticks don't recompose parent)
                     if (!isLive && duration > 0) {
-                        val progress = (currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-                        var scrubFraction by remember { mutableStateOf<Float?>(null) }
-                        val shownFraction = scrubFraction ?: progress
-                        val shownPositionMs = (shownFraction * duration).toLong()
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = formatTime(shownPositionMs),
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                modifier = Modifier.width(42.dp)
-                            )
-                            @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
-                            Slider(
-                                value = shownFraction,
-                                onValueChange = { frac ->
-                                    isScrubbing = true
-                                    lastInteractionTime = System.currentTimeMillis()
-                                    scrubFraction = frac
-                                },
-                                onValueChangeFinished = {
-                                    val targetFrac = scrubFraction
-                                    if (targetFrac != null) {
-                                        val targetMs = (targetFrac * duration).toLong()
-                                        currentPosition = targetMs
-                                        Media3Manager.getPlayer()?.seekTo(targetMs)
-                                    }
-                                    scrubFraction = null
-                                    isScrubbing = false
-                                    lastInteractionTime = System.currentTimeMillis()
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp)
-                                    .height(24.dp), // Slimmer slider height
-                                thumb = {
-                                    androidx.compose.material3.SliderDefaults.Thumb(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = AccentBlue),
-                                        modifier = Modifier.size(12.dp) // Smaller thumb
-                                    )
-                                },
-                                track = { sliderState ->
-                                    androidx.compose.material3.SliderDefaults.Track(
-                                        colors = androidx.compose.material3.SliderDefaults.colors(
-                                            activeTrackColor = AccentBlue,
-                                            inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                                        ),
-                                        sliderState = sliderState,
-                                        modifier = Modifier.height(3.dp) // Thinner track
-                                    )
-                                }
-                            )
-                            Text(
-                                text = formatTime(duration),
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                                modifier = Modifier.width(42.dp)
-                            )
-                        }
+                        PlayerVodSeekBar(
+                            duration = duration,
+                            isScrubbing = isScrubbing,
+                            onScrubbingChanged = { isScrubbing = it },
+                            onInteraction = { lastInteractionTime = System.currentTimeMillis() },
+                        )
                     }
 
                     if (!isLandscape && (is360Detected || currentVrMode != VrMode.NORMAL)) {
@@ -2829,6 +2756,119 @@ private fun VrModeOptionCard(
         )
     }
 }
+@Composable
+private fun PlayerClockText(modifier: Modifier = Modifier) {
+    val clockText by produceState(initialValue = "") {
+        val days = arrayOf("Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab")
+        val months = arrayOf("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
+        while (coroutineContext.isActive) {
+            val now = java.time.LocalDateTime.now()
+            val day = days[now.dayOfWeek.value % 7]
+            val month = months[now.monthValue - 1]
+            value = "%s, %02d %s %04d | %02d:%02d:%02d".format(
+                day, now.dayOfMonth, month, now.year,
+                now.hour, now.minute, now.second
+            )
+            delay(1000L)
+        }
+    }
+    Text(
+        text = clockText,
+        color = Color.White.copy(alpha = 0.85f),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun PlayerVodSeekBar(
+    duration: Long,
+    isScrubbing: Boolean,
+    onScrubbingChanged: (Boolean) -> Unit,
+    onInteraction: () -> Unit,
+) {
+    var scrubFraction by remember { mutableStateOf<Float?>(null) }
+    var optimisticPosMs by remember { mutableLongStateOf(-1L) }
+    val currentPosition by produceState(initialValue = 0L, duration, isScrubbing) {
+        while (coroutineContext.isActive) {
+            val player = Media3Manager.getPlayer()
+            if (player != null && !isScrubbing) {
+                value = player.currentPosition.coerceAtLeast(0L)
+            }
+            delay(500L)
+        }
+    }
+    LaunchedEffect(currentPosition) {
+        if (optimisticPosMs >= 0L && kotlin.math.abs(currentPosition - optimisticPosMs) < 1500L) {
+            optimisticPosMs = -1L
+        }
+    }
+    val basePos = if (optimisticPosMs >= 0L) optimisticPosMs else currentPosition
+    val progress = (basePos.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    val shownFraction = scrubFraction ?: progress
+    val shownPositionMs = (shownFraction * duration).toLong()
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = formatTime(shownPositionMs),
+            color = Color.White,
+            fontSize = 11.sp,
+            modifier = Modifier.width(42.dp)
+        )
+        @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+        Slider(
+            value = shownFraction,
+            onValueChange = { frac ->
+                onScrubbingChanged(true)
+                onInteraction()
+                scrubFraction = frac
+            },
+            onValueChangeFinished = {
+                val targetFrac = scrubFraction
+                if (targetFrac != null) {
+                    val targetMs = (targetFrac * duration).toLong()
+                    optimisticPosMs = targetMs
+                    Media3Manager.getPlayer()?.seekTo(targetMs)
+                }
+                scrubFraction = null
+                onScrubbingChanged(false)
+                onInteraction()
+            },
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp)
+                .height(24.dp),
+            thumb = {
+                androidx.compose.material3.SliderDefaults.Thumb(
+                    interactionSource = remember { MutableInteractionSource() },
+                    colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = AccentBlue),
+                    modifier = Modifier.size(12.dp)
+                )
+            },
+            track = { sliderState ->
+                androidx.compose.material3.SliderDefaults.Track(
+                    colors = androidx.compose.material3.SliderDefaults.colors(
+                        activeTrackColor = AccentBlue,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                    ),
+                    sliderState = sliderState,
+                    modifier = Modifier.height(3.dp)
+                )
+            }
+        )
+        Text(
+            text = formatTime(duration),
+            color = Color.White,
+            fontSize = 11.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            modifier = Modifier.width(42.dp)
+        )
+    }
+}
+
 private fun formatTime(ms: Long): String {
     val seconds = (ms / 1000) % 60
     val minutes = (ms / 60000) % 60

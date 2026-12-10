@@ -162,7 +162,7 @@ object Media3Manager {
         }
         val loadControl = StreamPlaybackFactory.createDefaultLoadControl(
             maxBufferMs = maxBufferMs,
-            targetBufferBytes = 128 * 1024 * 1024,
+            targetBufferBytes = StreamPlaybackFactory.adaptiveTargetBufferBytes(context),
         )
 
         val fastRetryPolicy = StreamPlaybackFactory.createFastRetryPolicy()
@@ -365,6 +365,7 @@ object Media3Manager {
             return null
         }
         if (refreshedChannels.isEmpty()) return null
+        com.dinsplayer.app.core.network.LiveTvChannelCache.clear()
 
         val currentChannelId = _activeChannelId.value
         val currentTvgId = _activeChannels.value
@@ -681,6 +682,7 @@ object Media3Manager {
         cancelPendingTimers()
         player?.release()
         player = null
+        (baseDrmProvider as? BoundedDrmSessionManagerProvider)?.releaseAll()
         baseOkHttpClient = null
         baseDrmProvider = null
         baseRetryPolicy = null

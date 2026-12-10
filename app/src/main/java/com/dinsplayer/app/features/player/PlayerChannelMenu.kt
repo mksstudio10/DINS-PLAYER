@@ -48,8 +48,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -326,17 +329,34 @@ private fun PortraitLayout(
     val searchFocusRequester = remember { FocusRequester() }
     val closeButtonFocusRequester = remember { FocusRequester() }
 
-    // Pre-compute current program per EPG channel key — updated once per epgData change
-    val now = System.currentTimeMillis()
-    val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> = remember(epgData, now / 60_000L) {
-        com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, now)
+    // Pre-compute current program map and channel filter off the main thread so large playlists
+    // and XMLTV dumps never cause frame drops while video is playing behind the menu.
+    val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> by produceState(
+        initialValue = emptyMap(),
+        epgData,
+    ) {
+        while (coroutineContext.isActive) {
+            val snapMs = System.currentTimeMillis()
+            value = withContext(Dispatchers.Default) {
+                com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, snapMs)
+            }
+            delay(60_000L)
+        }
     }
 
-    val filtered = remember(selectedGroup, searchQuery, channels) {
-        channels.filter { ch ->
-            val g = selectedGroup == "Semua" || ch.groupTitle == selectedGroup
-            val s = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
-            g && s
+    val filtered by produceState(
+        initialValue = channels,
+        selectedGroup,
+        searchQuery,
+        channels,
+    ) {
+        if (searchQuery.isNotBlank()) delay(120L)
+        value = withContext(Dispatchers.Default) {
+            channels.filter { ch ->
+                val g = selectedGroup == "Semua" || ch.groupTitle == selectedGroup
+                val s = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
+                g && s
+            }
         }
     }
     
@@ -536,16 +556,32 @@ private fun LandscapeLayout(
     val searchFocusRequester = remember { FocusRequester() }
     val closeButtonFocusRequester = remember { FocusRequester() }
 
-    val now2 = System.currentTimeMillis()
-    val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> = remember(epgData, now2 / 60_000L) {
-        com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, now2)
+    val epgNowMap: Map<String, com.dinsplayer.app.core.epg.EpgProgram> by produceState(
+        initialValue = emptyMap(),
+        epgData,
+    ) {
+        while (coroutineContext.isActive) {
+            val snapMs = System.currentTimeMillis()
+            value = withContext(Dispatchers.Default) {
+                com.dinsplayer.app.core.epg.EpgManager.buildNowMap(epgData, snapMs)
+            }
+            delay(60_000L)
+        }
     }
 
-    val filtered = remember(selectedGroup, searchQuery, channels) {
-        channels.filter { ch ->
-            val g = selectedGroup == "Semua" || ch.groupTitle == selectedGroup
-            val s = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
-            g && s
+    val filtered by produceState(
+        initialValue = channels,
+        selectedGroup,
+        searchQuery,
+        channels,
+    ) {
+        if (searchQuery.isNotBlank()) delay(120L)
+        value = withContext(Dispatchers.Default) {
+            channels.filter { ch ->
+                val g = selectedGroup == "Semua" || ch.groupTitle == selectedGroup
+                val s = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
+                g && s
+            }
         }
     }
     

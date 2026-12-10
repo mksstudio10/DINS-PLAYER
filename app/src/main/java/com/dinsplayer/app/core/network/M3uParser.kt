@@ -21,12 +21,11 @@ object M3uParser {
     private val PATTERN_TVG_ID    = java.util.regex.Pattern.compile("""tvg-id=["']([^"']*)["']""")
     private val PATTERN_TVG_NAME  = java.util.regex.Pattern.compile("""tvg-name=["']([^"']*)["']""")
 
-    private val client = FallbackDns.configure(
-        OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .callTimeout(150, TimeUnit.SECONDS)
-    ).build()
+    private val client = SharedHttpClient.newBuilder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .callTimeout(150, TimeUnit.SECONDS)
+        .build()
 
     // Tried after the global and premium agents in UserAgents.fetchChain.
     internal val legacyAgents: List<String> get() = IPTV_USER_AGENTS

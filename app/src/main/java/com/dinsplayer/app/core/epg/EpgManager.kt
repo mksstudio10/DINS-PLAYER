@@ -1,7 +1,7 @@
 package com.dinsplayer.app.core.epg
 
 import android.util.Log
-import com.dinsplayer.app.core.network.FallbackDns
+import com.dinsplayer.app.core.network.SharedHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -167,6 +167,10 @@ object EpgManager {
         }
     }
 
+    fun clearNormCache() {
+        normCache.clear()
+    }
+
     fun normalizeKey(raw: String): String {
         if (raw.isEmpty()) return ""
         normCache[raw]?.let { return it }
@@ -176,17 +180,15 @@ object EpgManager {
         return normalized
     }
 
-    private val client = FallbackDns.configure(
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-    ).build()
+    private val client = SharedHttpClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
 
-    private val checkClient = FallbackDns.configure(
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-    ).build()
+    private val checkClient = SharedHttpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
 
     // Default EPGs remain empty until the user adds XMLTV sources or loads a playlist with url-tvg
     val defaultUrls: List<String> = emptyList()

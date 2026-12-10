@@ -192,8 +192,8 @@ fun SetelanScreen(
     val appVersion = remember(context) {
         try {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            info.versionName ?: "1.0.0"
-        } catch (_: Exception) { "1.0.0" }
+            info.versionName ?: "1.0.1"
+        } catch (_: Exception) { "1.0.1" }
     }
 
     val epgUrlsPref = prefs?.get(KEY_EPG_URLS)

@@ -82,7 +82,8 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
     val context = LocalContext.current
     val wide = rememberIsWideNav()
     val db = remember { AppDatabase.get(context) }
-    val playlists by db.playlistDao().observeAll().collectAsState(initial = emptyList())
+    val playlistsState by db.playlistDao().observeAll().collectAsState(initial = null)
+    val playlists = playlistsState.orEmpty()
     
     var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
     var channelItems by remember { mutableStateOf<List<ChannelItem>>(emptyList()) }
@@ -189,14 +190,17 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
         "${activePlaylist?.id}|${activePlaylist?.type}|${activePlaylist?.source}|${activePlaylist?.serverUrl}|${activePlaylist?.username}|${activePlaylist?.password}|${activePlaylist?.userAgent}|${activePlaylist?.customHeaders}"
     }
 
-    LaunchedEffect(reloadKey) {
+    val playlistsLoaded = playlistsState != null
+    LaunchedEffect(reloadKey, playlistsLoaded) {
         exitMultiSelect()
+        if (!playlistsLoaded) return@LaunchedEffect
         if (playlists.isEmpty() || activePlaylist == null) {
             channels = emptyList()
             channelItems = emptyList()
             groups = emptyList()
             errorMessage = ""
             loadingMessage = ""
+            com.dinsplayer.app.core.network.LiveTvChannelCache.clear()
             Media3Manager.setActiveChannels(emptyList())
             Media3Manager.setActivePlaylist(null)
             Media3Manager.setActivePlaylistProtected(false)
@@ -204,6 +208,21 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
         }
 
         val targetPlaylist = activePlaylist
+        val isProtected = com.dinsplayer.app.core.network.PlaylistProtection.isProtected(targetPlaylist)
+
+        com.dinsplayer.app.core.network.LiveTvChannelCache.get(reloadKey)?.let { cached ->
+            channels = cached.channels
+            channelItems = cached.items
+            groups = cached.groups
+            if (selectedGroup !in cached.groups) selectedGroup = "Semua"
+            errorMessage = ""
+            loadingMessage = ""
+            isLoading = false
+            Media3Manager.setActiveChannels(cached.items)
+            Media3Manager.setActivePlaylist(targetPlaylist)
+            Media3Manager.setActivePlaylistProtected(isProtected)
+            return@LaunchedEffect
+        }
 
         isLoading = true
         errorMessage = ""
@@ -224,16 +243,24 @@ fun LiveTvScreen(initialPlaylistId: Long? = null) {
                     list.map { it.groupTitle }.filter { it.isNotBlank() && it != "Semua" }.distinct().sorted(),
                 )
             }
+            val resolvedGroups = listOf("Semua") + uniqueGroups
             channels = fetchedChannels
             channelItems = fetchedItems
+            com.dinsplayer.app.core.network.LiveTvChannelCache.put(
+                com.dinsplayer.app.core.network.LiveTvChannelCache.Entry(
+                    reloadKey = reloadKey,
+                    channels = fetchedChannels,
+                    items = fetchedItems,
+                    groups = resolvedGroups,
+                    loadedAtMs = System.currentTimeMillis(),
+                )
+            )
             // Push channel list to Media3Manager so PlayerScreen can use it for in-player menu
             Media3Manager.setActiveChannels(fetchedItems)
             Media3Manager.setActivePlaylist(targetPlaylist)
-            Media3Manager.setActivePlaylistProtected(
-                com.dinsplayer.app.core.network.PlaylistProtection.isProtected(targetPlaylist)
-            )
-            groups = listOf("Semua") + uniqueGroups
-            if (selectedGroup !in groups) selectedGroup = "Semua"
+            Media3Manager.setActivePlaylistProtected(isProtected)
+            groups = resolvedGroups
+            if (selectedGroup !in resolvedGroups) selectedGroup = "Semua"
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {

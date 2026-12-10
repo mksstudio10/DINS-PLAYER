@@ -1,13 +1,20 @@
 package com.dinsplayer.app
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
+import android.content.ComponentCallbacks2
+import android.content.Context
 import android.os.Bundle
+import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.dinsplayer.app.core.epg.EpgManager
+import com.dinsplayer.app.core.network.LiveTvChannelCache
+import com.dinsplayer.app.core.network.SharedHttpClient
 import com.dinsplayer.app.core.schedule.SleepScheduleManager
 
 class DinsApplication : Application(), ImageLoaderFactory {
@@ -37,28 +44,50 @@ class DinsApplication : Application(), ImageLoaderFactory {
     }
 
     override fun newImageLoader(): ImageLoader {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memCachePercent = if (am?.isLowRamDevice == true) 0.10 else 0.16
         return ImageLoader.Builder(this)
-            .okHttpClient {
-                com.dinsplayer.app.core.network.FallbackDns
-                    .configure(okhttp3.OkHttpClient.Builder())
-                    .build()
-            }
+            .okHttpClient { SharedHttpClient.newBuilder().build() }
             .components {
                 add(VideoFrameDecoder.Factory())
             }
+            .allowRgb565(true)
             .crossfade(false)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    .maxSizePercent(memCachePercent)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizePercent(0.05)
+                    .maxSizePercent(0.04)
                     .build()
             }
             .respectCacheHeaders(false)
             .build()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+            SharedHttpClient.evictIdleConnections()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            EpgManager.clearNormCache()
+            LiveTvChannelCache.clear()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        SharedHttpClient.evictIdleConnections()
+        EpgManager.clearNormCache()
+        LiveTvChannelCache.clear()
     }
 }
