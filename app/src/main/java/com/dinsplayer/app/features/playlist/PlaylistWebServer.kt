@@ -1239,7 +1239,19 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     cursor: pointer;
     margin-bottom: 10px;
   }
-  .submit-btn:disabled, .outline-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .submit-btn:disabled, .outline-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+  .btn-spin {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    border: 2px solid rgba(255,255,255,0.35);
+    border-top-color: currentColor;
+    border-radius: 50%;
+    vertical-align: -2px;
+    margin-right: 6px;
+    animation: btnSpin 0.8s linear infinite;
+  }
+  @keyframes btnSpin { to { transform: rotate(360deg); } }
   .hidden { display: none; }
 </style>
 </head>
@@ -1480,7 +1492,7 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
   function downloadToDevice() {
     var btn = document.getElementById('downloadBtn');
     btn.disabled = true;
-    btn.innerText = 'Menyimpan...';
+    btn.innerHTML = '<span class="btn-spin"></span> Mengunduh &amp; menyimpan...';
     fetch('/api/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Session-Token': SESSION_TOKEN },
@@ -1496,14 +1508,14 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     .catch(function(err) { showMsg('Gagal menyimpan: ' + err, false); })
     .finally(function() {
       btn.disabled = false;
-      btn.innerText = 'Unduh/Simpan M3U ke Perangkat';
+      btn.textContent = 'Unduh/Simpan M3U ke Perangkat';
     });
   }
 
   function submitPlaylist() {
     var btn = document.getElementById('submitBtn');
     btn.disabled = true;
-    btn.innerText = 'Menyimpan...';
+    btn.innerHTML = '<span class="btn-spin"></span> Menyimpan...';
 
     fetch('/api/playlist', {
       method: 'POST',
@@ -1525,7 +1537,7 @@ private const val WEB_FORM_HTML = """<!DOCTYPE html>
     })
     .finally(function() {
       btn.disabled = false;
-      btn.innerText = 'Simpan';
+      btn.textContent = 'Simpan';
     });
   }
 </script>

@@ -144,6 +144,14 @@ fun PlayerScreen(
     
     val configuration    = LocalConfiguration.current
     val isLandscape      = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val isTv             = remember(context) {
+        val uiMode = (context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager)
+            ?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+        val pm = context.packageManager
+        uiMode ||
+            pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK) ||
+            !pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
+    }
     
     // Aspect ratio cycles: FIT → FILL → ZOOM
     val aspectRatioCycle = listOf(
@@ -231,9 +239,13 @@ fun PlayerScreen(
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
+    val nextChannelFocusRequester = remember { FocusRequester() }
     val menuFocusRequester = remember { FocusRequester() }
     val errorRetryFocusRequester = remember { FocusRequester() }
     val unlockFocusRequester = remember { FocusRequester() }
+    val primaryControlsFocusRequester: () -> FocusRequester = {
+        if (playerState is PlayerState.Error && channels.isNotEmpty()) nextChannelFocusRequester else playPauseFocusRequester
+    }
 
     androidx.activity.compose.BackHandler(enabled = isLocked) {
         showUnlock = !showUnlock
@@ -262,7 +274,7 @@ fun PlayerScreen(
             if (!showChannelMenu && !showSettings && !showVrDialog && !showServerDialog && !isLocked) {
                 delay(120L)
                 try {
-                    playPauseFocusRequester.requestFocus()
+                    primaryControlsFocusRequester().requestFocus()
                 } catch (_: Exception) {}
             }
         } else if (!showChannelMenu && !showSettings && !showVrDialog && !showServerDialog && !(isLocked && showUnlock)) {
@@ -279,7 +291,7 @@ fun PlayerScreen(
             delay(100L)
             try {
                 if (showControls) {
-                    playPauseFocusRequester.requestFocus()
+                    primaryControlsFocusRequester().requestFocus()
                 } else {
                     rootFocusRequester.requestFocus()
                 }
@@ -287,12 +299,18 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(playerState) {
+    LaunchedEffect(playerState, channels.isNotEmpty()) {
         if (playerState is PlayerState.Error) {
-            delay(150L)
-            try {
-                errorRetryFocusRequester.requestFocus()
-            } catch (_: Exception) {}
+            if (channels.isNotEmpty() && !showChannelMenu && !showSettings && !showVrDialog && !showServerDialog && !isLocked) {
+                showControls = true
+                for (delayMs in listOf(120L, 220L, 380L)) {
+                    delay(delayMs)
+                    if (runCatching { nextChannelFocusRequester.requestFocus() }.isSuccess) break
+                }
+            } else {
+                delay(150L)
+                runCatching { errorRetryFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -491,7 +509,7 @@ fun PlayerScreen(
             delay(100L)
             try {
                 if (showControls) {
-                    playPauseFocusRequester.requestFocus()
+                    primaryControlsFocusRequester().requestFocus()
                 } else {
                     rootFocusRequester.requestFocus()
                 }
@@ -522,10 +540,10 @@ fun PlayerScreen(
     }
 
     // Auto-hide controls or unlock button after 3.5 seconds of no interaction
-    LaunchedEffect(showControls, showUnlock, lastInteractionTime, showPlayerTutorial, isScrubbing) {
-        if ((showControls || showUnlock) && !isScrubbing) {
+    LaunchedEffect(showControls, showUnlock, lastInteractionTime, showPlayerTutorial, isScrubbing, playerState) {
+        if ((showControls || showUnlock) && !isScrubbing && playerState !is PlayerState.Error) {
             delay(3500L)
-            if (!isScrubbing && !showSettings && !showChannelMenu && !showPlayerTutorial) {
+            if (!isScrubbing && !showSettings && !showChannelMenu && !showPlayerTutorial && playerState !is PlayerState.Error) {
                 showControls = false
                 showUnlock = false
             }
@@ -1571,6 +1589,7 @@ fun PlayerScreen(
                                                 .size(lsSkipSize)
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(if (channels.isNotEmpty()) pillBg else pillBg.copy(alpha = 0.5f))
+                                                .focusRequester(nextChannelFocusRequester)
                                                 .tvFocusRing(RoundedCornerShape(12.dp))
                                         ) {
                                             Icon(
@@ -1687,22 +1706,24 @@ fun PlayerScreen(
                                         )
                                     }
 
-                                    IconButton(
-                                        onClick = {
-                                            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                        },
-                                        modifier = Modifier
-                                            .size(lsCtrlSize)
-                                            .clip(CircleShape)
-                                            .background(ctrlBg)
-                                            .tvFocusRing(CircleShape)
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.FullscreenExit,
-                                            contentDescription = "Keluar Layar Penuh",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(lsIconSize)
-                                        )
+                                    if (!isTv) {
+                                        IconButton(
+                                            onClick = {
+                                                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                            },
+                                            modifier = Modifier
+                                                .size(lsCtrlSize)
+                                                .clip(CircleShape)
+                                                .background(ctrlBg)
+                                                .tvFocusRing(CircleShape)
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.FullscreenExit,
+                                                contentDescription = "Keluar Layar Penuh",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(lsIconSize)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1767,11 +1788,13 @@ fun PlayerScreen(
                                 ) {
                                     Icon(Icons.Filled.Settings, "Setelan", tint = Color.White, modifier = Modifier.size(pIconSize))
                                 }
-                                IconButton(
-                                    onClick = { activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE },
-                                    modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.Fullscreen, "Layar Penuh", tint = Color.White, modifier = Modifier.size(pIconSize))
+                                if (!isTv) {
+                                    IconButton(
+                                        onClick = { activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE },
+                                        modifier = Modifier.size(pCtrlSize).clip(CircleShape).background(ctrlBg).tvFocusRing(CircleShape)
+                                    ) {
+                                        Icon(Icons.Filled.Fullscreen, "Layar Penuh", tint = Color.White, modifier = Modifier.size(pIconSize))
+                                    }
                                 }
                             }
                         }
@@ -1843,6 +1866,7 @@ fun PlayerScreen(
                                     },
                                     modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp))
                                         .background(if (channels.isNotEmpty() && currentChannelIndex < channels.size - 1) pillBg else pillBg.copy(alpha = 0.5f))
+                                        .focusRequester(nextChannelFocusRequester)
                                         .tvFocusRing(RoundedCornerShape(12.dp))
                                 ) {
                                     Icon(Icons.Filled.SkipNext, "Berikutnya", tint = Color.White.copy(alpha = if (channels.isNotEmpty() && currentChannelIndex < channels.size - 1) 1f else 0.4f), modifier = Modifier.size(24.dp))

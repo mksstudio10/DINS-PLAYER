@@ -663,7 +663,15 @@ fun PlaylistScreen(
                 playlistToEdit = playlistToEdit,
                 existingPlaylists = playlists,
                 initialImportUri = dialogImportRequest?.uri,
-                onDismiss = { showAddDialog = false; playlistToEdit = null; isSaving = false; dialogImportRequest = null },
+                isSaving = isSaving,
+                onDismiss = {
+                    if (!isSaving) {
+                        showAddDialog = false
+                        playlistToEdit = null
+                        isSaving = false
+                        dialogImportRequest = null
+                    }
+                },
                 onAdd     = { newPlaylist ->
                     if (isSaving) return@AddPlaylistDialog
                     isSaving = true
@@ -684,13 +692,19 @@ fun PlaylistScreen(
                                     dao.insert(candidate)
                                 }
                             }
+                            showAddDialog = false
+                            playlistToEdit = null
+                            dialogImportRequest = null
+                        } catch (e: Exception) {
+                            android.widget.Toast.makeText(
+                                context,
+                                "Gagal menyimpan: ${e.message}",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
                         } finally {
                             isSaving = false
                         }
                     }
-                    showAddDialog = false
-                    playlistToEdit = null
-                    dialogImportRequest = null
                 }
             )
         }
@@ -1178,6 +1192,7 @@ private fun AddPlaylistDialog(
     playlistToEdit: Playlist?,
     existingPlaylists: List<Playlist>,
     initialImportUri: android.net.Uri? = null,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onAdd: (Playlist) -> Unit,
 ) {
@@ -1450,25 +1465,39 @@ private fun AddPlaylistDialog(
     }
 
     var isDownloading by remember { mutableStateOf(false) }
+    var downloadStatus by remember { mutableStateOf("") }
+    var downloadResult by remember { mutableStateOf<Boolean?>(null) }
+    var downloadResultMessage by remember { mutableStateOf("") }
+
+    LaunchedEffect(urlOrRaw, name, selectedType) {
+        if (!isDownloading) {
+            downloadResult = null
+            downloadResultMessage = ""
+        }
+    }
 
     fun handleDownloadToDevice() {
-        if (isDownloading) return
+        if (isDownloading || isSaving) return
         if (name.isBlank() || urlOrRaw.isBlank()) {
             android.widget.Toast.makeText(context, "Nama dan Link/Isi M3U wajib diisi!", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
         if (isPremiumProtected || UserAgents.isPremium(currentUserAgent)) {
             isPremiumProtected = true
+            downloadResult = false
+            downloadResultMessage = PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE
             android.widget.Toast.makeText(context, PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE, android.widget.Toast.LENGTH_LONG).show()
             return
         }
+        downloadResult = null
+        downloadResultMessage = ""
         isDownloading = true
         coroutineScope.launch {
             try {
-                android.widget.Toast.makeText(context, "Mulai mengunduh playlist...", android.widget.Toast.LENGTH_SHORT).show()
                 val trimmedSource = urlOrRaw.trim()
                 val isUrl = trimmedSource.startsWith("http://", ignoreCase = true) ||
                     trimmedSource.startsWith("https://", ignoreCase = true)
+                downloadStatus = if (isUrl) "Mengunduh playlist..." else "Membaca isi playlist..."
                 val contentToSave = if (isUrl) {
                     val downloadRes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         PlaylistProtection.fetchM3uForDeviceDownload(
@@ -1481,6 +1510,8 @@ private fun AddPlaylistDialog(
                         is PlaylistProtection.SafeDownloadResult.Allowed -> downloadRes.content
                         is PlaylistProtection.SafeDownloadResult.BlockedPremiumOnly -> {
                             isPremiumProtected = true
+                            downloadResult = false
+                            downloadResultMessage = PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE
                             android.widget.Toast.makeText(
                                 context,
                                 PlaylistProtection.BLOCKED_DOWNLOAD_MESSAGE,
@@ -1514,16 +1545,22 @@ private fun AddPlaylistDialog(
                 } else {
                     trimmedSource
                 }
-                
+
+                downloadStatus = "Menyimpan file M3U ke perangkat..."
                 val savedPath = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     PlaylistDownloads.saveM3u(context, name, contentToSave)
                 }
 
+                downloadResult = true
+                downloadResultMessage = "Berhasil disimpan di $savedPath"
                 android.widget.Toast.makeText(context, "Berhasil disimpan di $savedPath", android.widget.Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
+                downloadResult = false
+                downloadResultMessage = "Gagal menyimpan: ${e.message}"
                 android.widget.Toast.makeText(context, "Gagal menyimpan: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
             } finally {
                 isDownloading = false
+                downloadStatus = ""
             }
         }
     }
@@ -1563,14 +1600,18 @@ private fun AddPlaylistDialog(
         label = "dialogTranslateY"
     )
 
+    val isBusy = isDownloading || isSaving
+
     // decorFitsSystemWindows = false: the dialog owns a separate window, so the activity's
     // adjustResize never reaches it. With decor fitting on, WindowInsets.ime reads 0 inside the
     // dialog and imePadding does nothing; the keyboard then covers the Simpan/Batal row.
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
         properties = androidx.compose.ui.window.DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
+            dismissOnBackPress = !isBusy,
+            dismissOnClickOutside = !isBusy,
         ),
     ) {
         Surface(
@@ -1985,9 +2026,11 @@ private fun AddPlaylistDialog(
                         var isDownloadFocused by remember { mutableStateOf(false) }
                         OutlinedButton(
                             onClick = { handleDownloadToDevice() },
+                            enabled = !isBusy,
                             colors = ButtonDefaults.outlinedButtonColors(
                                 contentColor = if (isDownloadFocused) Color.White else AccentBlue,
-                                containerColor = if (isDownloadFocused) Color.White.copy(alpha = 0.15f) else Color.Transparent
+                                containerColor = if (isDownloadFocused) Color.White.copy(alpha = 0.15f) else Color.Transparent,
+                                disabledContentColor = AccentBlue.copy(alpha = 0.75f),
                             ),
                             border = androidx.compose.foundation.BorderStroke(
                                 if (isDownloadFocused) 2.5.dp else 1.dp,
@@ -1998,9 +2041,85 @@ private fun AddPlaylistDialog(
                                 .fillMaxWidth()
                                 .onFocusChanged { isDownloadFocused = it.isFocused || it.hasFocus }
                         ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(com.dinsplayer.app.core.i18n.S.downloadM3u, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            if (isDownloading) {
+                                CircularProgressIndicator(
+                                    color = if (isDownloadFocused) Color.White else AccentBlue,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = downloadStatus.ifBlank { "Mengunduh..." },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else {
+                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(com.dinsplayer.app.core.i18n.S.downloadM3u, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            }
+                        }
+                        AnimatedVisibility(visible = isDownloading || downloadResult != null) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                            ) {
+                                if (isDownloading) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(AccentBlue.copy(alpha = 0.08f))
+                                            .border(1.dp, AccentBlue.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    ) {
+                                        Text(
+                                            text = downloadStatus.ifBlank { "Mengunduh..." },
+                                            color = AccentBlue,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(2.dp)),
+                                            color = AccentBlue,
+                                            trackColor = AccentBlue.copy(alpha = 0.20f),
+                                        )
+                                    }
+                                } else if (downloadResult != null) {
+                                    val isOk = downloadResult == true
+                                    val resTint = if (isOk) AccentBlue else ColorError
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(resTint.copy(alpha = 0.10f))
+                                            .border(1.dp, resTint.copy(alpha = 0.40f), RoundedCornerShape(10.dp))
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isOk) Icons.Default.CheckCircle else Icons.Default.Warning,
+                                            contentDescription = null,
+                                            tint = resTint,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = downloadResultMessage,
+                                            color = resTint,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2009,6 +2128,7 @@ private fun AddPlaylistDialog(
                     var isBatalFocused by remember { mutableStateOf(false) }
                     OutlinedButton(
                         onClick = onDismiss,
+                        enabled = !isBusy,
                         modifier = Modifier
                             .weight(1f)
                             .tvFocusRing(RoundedCornerShape(10.dp))
@@ -2026,6 +2146,7 @@ private fun AddPlaylistDialog(
 
                     var isSaveFocused by remember { mutableStateOf(false) }
                     Button(
+                        enabled = !isBusy,
                         onClick = {
                             val trimmedServer = serverUrl.trim()
                             val trimmedSourceInput = urlOrRaw.trim()
@@ -2135,7 +2256,19 @@ private fun AddPlaylistDialog(
                             containerColor = if (isSaveFocused) Color(0xFF3B82F6) else AccentBlue
                         ),
                         shape = RoundedCornerShape(10.dp),
-                    ) { Text(if (playlistToEdit != null) com.dinsplayer.app.core.i18n.S.save else com.dinsplayer.app.core.i18n.S.add) }
+                    ) {
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Menyimpan...")
+                        } else {
+                            Text(if (playlistToEdit != null) com.dinsplayer.app.core.i18n.S.save else com.dinsplayer.app.core.i18n.S.add)
+                        }
+                    }
                 }
             }
         }
